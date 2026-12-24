@@ -202,7 +202,7 @@ pub fn verify_external_jwt(
         return Err(invalid("it is meant for a different audience"));
     }
     let expires = seconds("exp").ok_or_else(|| invalid("it never expires"))?;
-    if now > expires + CLOCK_LEEWAY_SECONDS {
+    if now > expires.saturating_add(CLOCK_LEEWAY_SECONDS) {
         return Err(invalid("it has expired"));
     }
     if seconds("nbf").or(seconds("iat")).is_some_and(|at| at > now + CLOCK_LEEWAY_SECONDS) {

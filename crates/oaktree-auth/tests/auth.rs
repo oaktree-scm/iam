@@ -1,0 +1,526 @@
+use oaktree_auth::*;
+use oaktree_core::{Changeset, ContributorRole, RepoPath};
+use oaktree_crypto::{HybridKeypair, JwkSet, JwtSigner, KeyRing};
+use oaktree_storage::{MvccCatalog, StorageError, Transaction};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+const NOW: i64 = 1_800_000_000_000_000_000;
+const CORE: RepoName<'static> = RepoName {
+    org: "acme",
+    repo: "core",
+};
+
+struct Everyone;
+
+fn org(slug: &str) -> OrgRef {
+    OrgRef {
+        id: format!("o_{slug}"),
+        slug: slug.to_string(),
+    }
+}
+
+impl Directory for Everyone {
+    fn org_grant(
+        &self,
+        _: &mut Transaction,
+        _: &Identity<'_>,
+        name: OrgName<'_>,
+    ) -> Result<Grant<OrgRef>, AuthError> {
+        Ok(Grant::open(org(name.0), Permissions::everyday()))
+    }
+
+    fn repo_grant(
+        &self,
+        _: &mut Transaction,
+        _: &Identity<'_>,
+        name: RepoName<'_>,
+    ) -> Result<Grant<RepoRef>, AuthError> {
+        let target = RepoRef {
+            id: format!("r_{}", name.repo),
+            name: name.repo.to_string(),
+            org: org(name.org),
+        };
+        Ok(Grant {
+            unreadable: vec![RepoPath::new("secret")?],
+            unwritable: vec![RepoPath::new("locked")?],
+            ..Grant::open(target, Permissions::everyday())
+        })
+    }
+
+    fn is_platform_admin(
+        &self,
+        _: &mut Transaction,
+        who: &Identity<'_>,
+    ) -> Result<bool, AuthError> {
+        Ok(*who.subject
+            == Subject::Account {
+                id: "operator".to_string(),
+            })
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    catalog: Arc<MvccCatalog>,
+    engine: AuthEngine,
+    alice: HybridKeypair,
+}
+
+impl Fixture {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let catalog = Arc::new(MvccCatalog::open(dir.path().join("catalog.redb"))?);
+        let engine = AuthEngine::new(
+            Arc::clone(&catalog),
+            Arc::new(KeyRing::single()?),
+            Arc::new(Everyone),
+            GcraConfig::default(),
+        );
+        let alice = HybridKeypair::generate()?;
+        let fixture = Self {
+            _dir: dir,
+            catalog,
+            engine,
+            alice,
+        };
+        for (id, admin) in [("alice", false), ("operator", true)] {
+            fixture.with(|tx| {
+                let mut account = Account {
+                    id: id.to_string(),
+                    display_name: id.to_string(),
+                    kind: AccountKind::Person,
+                    keys: Vec::new(),
+                    platform_admin: admin,
+                    disabled: false,
+                    created_at_ns: NOW,
+                    managed_by: None,
+                };
+                account.add_key(AccountKey {
+                    public_key: fixture.alice.public_key(),
+                    label: "laptop".to_string(),
+                    limits: Narrowing::unrestricted(Permissions::all()),
+                    added_at_ns: NOW,
+                    expires_at_ns: None,
+                    removed_at_ns: None,
+                })?;
+                Ok(save_account(tx, &account)?)
+            })?;
+        }
+        Ok(fixture)
+    }
+
+    fn with<T>(
+        &self,
+        work: impl FnMut(&mut Transaction) -> Result<T, AuthError>,
+    ) -> Result<T, AuthError> {
+        Ok(self.catalog.transact(work)?.0)
+    }
+
+    fn sign_in(&self, id: &str) -> Result<IssuedToken, AuthError> {
+        let proof = KeyProof::sign_in(id, &self.alice, NOW)?;
+        self.with(|tx| {
+            let (account, key) = check_sign_in(tx, &proof, NOW)?;
+            self.engine
+                .issue_for_account(tx, &account, &key, None, Ttl::hours(1), NOW)
+        })
+    }
+
+    fn caller(&self, token: &IssuedToken) -> Result<Caller, AuthError> {
+        Ok(Caller {
+            token: self.engine.verify_token(&token.token, NOW + 1)?,
+            peer: "test".to_string(),
+        })
+    }
+
+    fn may<A: Action>(&self, token: &IssuedToken, repo: RepoName<'_>) -> Result<(), AuthError> {
+        let caller = self.caller(token)?;
+        self.with(|tx| {
+            self.engine
+                .authorize::<A, RepoRef>(tx, &caller, repo, NOW + 1)
+                .map(drop)
+        })
+    }
+}
+
+fn agent(name: &str, max_depth: u8) -> Option<AgentSpec> {
+    Some(AgentSpec {
+        name: name.to_string(),
+        role: ContributorRole::ImplementerAgent,
+        max_depth,
+        model_id: None,
+        harness_id: None,
+        signing_key: None,
+    })
+}
+
+fn delegation(agent: Option<AgentSpec>, permissions: Permissions) -> Delegation {
+    Delegation {
+        agent,
+        limits: Narrowing::unrestricted(permissions),
+        ttl: Ttl::days(30),
+        binding: oaktree_auth::Binding::AsBefore,
+    }
+}
+
+#[test]
+fn sign_in_needs_the_registered_key_and_a_fresh_proof() -> TestResult {
+    let fx = Fixture::new()?;
+    let stranger = HybridKeypair::generate()?;
+    let forged = KeyProof::sign_in("alice", &stranger, NOW)?;
+    assert!(matches!(
+        fx.with(|tx| check_sign_in(tx, &forged, NOW).map(drop)),
+        Err(AuthError::ImpersonationBlocked(_))
+    ));
+    let proof = KeyProof::sign_in("alice", &fx.alice, NOW)?;
+    fx.with(|tx| check_sign_in(tx, &proof, NOW).map(drop))?;
+    assert!(fx.with(|tx| check_sign_in(tx, &proof, NOW).map(drop)).is_err());
+    let old = KeyProof::sign_in("alice", &fx.alice, i64::MIN)?;
+    assert!(fx.with(|tx| check_sign_in(tx, &old, NOW).map(drop)).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_delegated_token_can_only_get_narrower() -> TestResult {
+    let fx = Fixture::new()?;
+    let root = fx.caller(&fx.sign_in("alice")?)?;
+    let read_and_land = Permissions::READ_REPO.union(Permissions::LAND);
+    let child = fx.with(|tx| {
+        let mut wanted = delegation(agent("builder", 2), read_and_land);
+        wanted.limits.org_id = Some("o_acme".to_string());
+        wanted.limits.write_paths = vec![RepoPath::new("services")?];
+        fx.engine.delegate(tx, &root.token, wanted, NOW)
+    })?;
+    assert_eq!(child.actor, "agent:alice/builder");
+    assert_eq!(child.expires_at_ns, root.token.claims.expires_at_ns);
+    fx.may::<Land>(&child, CORE)?;
+    assert!(fx.may::<AdminRepo>(&child, CORE).is_err());
+    let elsewhere = RepoName {
+        org: "other",
+        repo: "core",
+    };
+    assert!(fx.may::<ReadRepo>(&child, elsewhere).is_err());
+
+    let held = fx.caller(&child)?;
+    let widen = |change: fn(&mut Delegation) -> Result<(), AuthError>| {
+        fx.with(|tx| {
+            let mut wanted = delegation(None, Permissions::READ_REPO);
+            change(&mut wanted)?;
+            fx.engine.delegate(tx, &held.token, wanted, NOW)
+        })
+    };
+    assert!(widen(|w| {
+        w.limits.permissions = Permissions::ADMIN_REPO;
+        Ok(())
+    })
+    .is_err());
+    assert!(widen(|w| {
+        w.limits.org_id = Some("o_other".to_string());
+        Ok(())
+    })
+    .is_err());
+    assert!(widen(|w| {
+        w.limits.write_paths = vec![RepoPath::new("other")?];
+        Ok(())
+    })
+    .is_err());
+    let second = widen(|w| {
+        w.agent = agent("helper", 9);
+        Ok(())
+    })?;
+    assert_eq!(second.actor, "agent:alice/builder/helper");
+    let deepest = fx.caller(&second)?;
+    let third = fx.with(|tx| {
+        let wanted = delegation(agent("more", 9), Permissions::READ_REPO);
+        fx.engine.delegate(tx, &deepest.token, wanted, NOW)
+    });
+    assert!(third.is_err());
+    assert!(widen(|w| {
+        w.agent = agent("../bob", 1);
+        Ok(())
+    })
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn revoking_anything_in_the_chain_revokes_everything_below_it() -> TestResult {
+    let fx = Fixture::new()?;
+    let key_name = account_key_name("alice", &fx.alice.public_key().key_id);
+    type Revoke = fn(&Fixture, &mut Transaction, &IssuedToken, &str) -> Result<(), AuthError>;
+    let ways: [Revoke; 5] = [
+        |fx, tx, root, _| fx.engine.revoke_token(tx, &root.token_id, NOW),
+        |fx, tx, _, _| fx.engine.revoke_all(tx, "account:alice").map(drop),
+        |fx, tx, _, _| fx.engine.revoke_all(tx, "agent:alice/builder").map(drop),
+        |fx, tx, _, key| fx.engine.revoke_all(tx, key).map(drop),
+        |_, tx, _, _| {
+            let mut account = active_account(tx, "alice")?;
+            account.disabled = true;
+            Ok(save_account(tx, &account)?)
+        },
+    ];
+    for revoke in ways {
+        let root = fx.sign_in("alice")?;
+        let parent = fx.caller(&root)?;
+        let child = fx.with(|tx| {
+            let wanted = delegation(agent("builder", 2), Permissions::READ_REPO);
+            fx.engine.delegate(tx, &parent.token, wanted, NOW)
+        })?;
+        let holder = fx.caller(&child)?;
+        let grandchild = fx.with(|tx| {
+            let wanted = delegation(agent("helper", 1), Permissions::READ_REPO);
+            fx.engine.delegate(tx, &holder.token, wanted, NOW)
+        })?;
+        fx.may::<ReadRepo>(&grandchild, CORE)?;
+        fx.with(|tx| revoke(&fx, tx, &root, &key_name))?;
+        assert!(fx.caller(&grandchild).is_err());
+        assert!(fx.with(|tx| fx.engine.check_current(tx, &holder.token, NOW)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn account_and_platform_actions_are_out_of_reach_for_agents_and_limited_tokens() -> TestResult {
+    let fx = Fixture::new()?;
+    let operator = fx.sign_in("operator")?;
+    let ordinary = fx.sign_in("alice")?;
+    let try_both = |token: &IssuedToken| -> Result<(bool, bool), AuthError> {
+        let caller = fx.caller(token)?;
+        let mut tx = fx.catalog.begin()?;
+        let account = fx
+            .engine
+            .authorize::<ManageAccount, AccountScope>(&mut tx, &caller, (), NOW)
+            .is_ok();
+        let platform = fx
+            .engine
+            .authorize::<AdminPlatform, PlatformScope>(&mut tx, &caller, (), NOW)
+            .is_ok();
+        Ok((account, platform))
+    };
+    assert_eq!(try_both(&operator)?, (true, true));
+    assert_eq!(try_both(&ordinary)?, (true, false));
+    let parent = fx.caller(&operator)?;
+    let helper = fx.with(|tx| {
+        let wanted = delegation(agent("helper", 1), Permissions::all());
+        fx.engine.delegate(tx, &parent.token, wanted, NOW)
+    })?;
+    assert_eq!(try_both(&helper)?, (false, false));
+    let limited = fx.with(|tx| {
+        let mut wanted = delegation(None, Permissions::everyday());
+        wanted.limits.org_id = Some("o_acme".to_string());
+        fx.engine.delegate(tx, &parent.token, wanted, NOW)
+    })?;
+    assert_eq!(try_both(&limited)?, (false, false));
+    Ok(())
+}
+
+#[test]
+fn closed_directories_are_neither_readable_nor_writable() -> TestResult {
+    let fx = Fixture::new()?;
+    let caller = fx.caller(&fx.sign_in("alice")?)?;
+    let permit =
+        fx.with(|tx| fx.engine.authorize::<Land, RepoRef>(tx, &caller, CORE, NOW))?;
+    assert!(permit.can_read(&RepoPath::new("src/secret")?));
+    assert!(!permit.can_read(&RepoPath::new("secret/key")?));
+    assert!(permit.check_writable(&[RepoPath::new("src/a")?]).is_ok());
+    assert!(permit.check_writable(&[RepoPath::new("locked/a")?]).is_err());
+    Ok(())
+}
+
+#[test]
+fn authorship_cannot_be_borrowed() -> TestResult {
+    let fx = Fixture::new()?;
+    let mut change = Changeset {
+        depth: 0,
+        parents: Default::default(),
+        author: "alice".to_string(),
+        author_key_id: [0; 16],
+        timestamp_ns: NOW,
+        message: "a change".to_string(),
+        metadata: BTreeMap::new(),
+        mutations: BTreeMap::new(),
+        signature: None,
+    };
+    let check = |change: &Changeset, submitter: &str, signed: bool| {
+        fx.with(|tx| {
+            fx.engine
+                .verify_authorship(tx, submitter, change, signed, NOW)
+                .map(|key| key.is_some())
+        })
+    };
+    assert!(!check(&change, "alice", false)?);
+    assert!(check(&change, "bob", false).is_err());
+    assert!(check(&change, "alice", true).is_err());
+    change.sign(&HybridKeypair::generate()?);
+    assert!(check(&change, "alice", false).is_err());
+    change.sign(&fx.alice);
+    assert!(check(&change, "bob", true)?);
+    change.message.push('!');
+    assert!(check(&change, "alice", true).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_new_device_is_added_only_after_its_code_is_approved() -> TestResult {
+    let fx = Fixture::new()?;
+    let device = HybridKeypair::generate()?;
+    let started = fx.with(|tx| {
+        let wanted = Permissions::READ_REPO.union(Permissions::ADMIN_ORG);
+        start_device_login(tx, device.public_key(), "ci".to_string(), wanted, NOW)
+    })?;
+    assert!(!started.device_code.contains(&started.user_code));
+    let poll = || fx.with(|tx| finish_device_login(tx, &started.device_code, NOW));
+    assert_eq!(poll()?, None);
+    let limits = Narrowing::unrestricted(Permissions::READ_REPO.union(Permissions::LAND));
+    let approve = |code: &str| {
+        fx.with(|tx| {
+            let mut account = active_account(tx, "alice")?;
+            approve_device_login(tx, code, &mut account, &limits, None, NOW)
+        })
+    };
+    assert!(approve("AAAAA-AAAAA").is_err());
+    approve(&started.user_code)?;
+    assert!(approve(&started.user_code).is_err());
+    assert_eq!(poll()?.as_deref(), Some("alice"));
+    assert!(poll().is_err());
+    let proof = KeyProof::sign_in("alice", &device, NOW)?;
+    let (_, key) = fx.with(|tx| check_sign_in(tx, &proof, NOW))?;
+    assert_eq!(key.limits.permissions, Permissions::READ_REPO);
+    Ok(())
+}
+
+#[test]
+fn workload_tokens_are_checked_against_the_policy_and_used_once() -> TestResult {
+    let fx = Fixture::new()?;
+    let provider = JwtSigner::generate()?;
+    fx.with(|tx| {
+        save_issuer(
+            tx,
+            &Issuer {
+                url: "https://ci.example".to_string(),
+                keys: JwkSet {
+                    keys: vec![provider.jwk()],
+                },
+                authorization_endpoint: None,
+                token_endpoint: None,
+                fetched_at_ns: NOW,
+            },
+        )?;
+        save_policy(
+            tx,
+            &FederationPolicy {
+                id: "deploy".to_string(),
+                org_id: "o_acme".to_string(),
+                issuer: "https://ci.example".to_string(),
+                audience: "oak".to_string(),
+                subject_pattern: "repo:acme/*:ref:heads/main".to_string(),
+                required_claims: BTreeMap::from([("trusted".to_string(), "true".to_string())]),
+                repo_id: Some("r_core".to_string()),
+                permissions: Permissions::READ_REPO,
+                write_paths: Vec::new(),
+                longest_token: Ttl::minutes(5),
+            },
+        )
+    })?;
+    let mint = |audience: &str, target_ref: &str, trusted: bool| {
+        issue_workload_jwt(
+            &provider,
+            WorkloadIdentity {
+                issuer: "https://ci.example/".to_string(),
+                audience: audience.to_string(),
+                org: "acme".to_string(),
+                repo: "core".to_string(),
+                repo_id: "r_core".to_string(),
+                target_ref: target_ref.to_string(),
+                changeset: String::new(),
+                environment: None,
+                job: "1".to_string(),
+                trusted,
+            },
+            Ttl::minutes(5),
+            NOW,
+        )
+    };
+    let exchange = |jwt: &str, now: i64| {
+        fx.with(|tx| {
+            let policy = load_policy(tx, "deploy")?;
+            let claims =
+                verify_external_jwt(tx, &policy.issuer, &policy.audience, jwt, now)?;
+            fx.engine
+                .issue_for_workload(tx, policy, &claims, Ttl::days(300), now)
+        })
+    };
+    let good = mint("oak", "heads/main", true)?;
+    let token = exchange(&good, NOW)?;
+    assert_eq!(token.expires_at_ns, Ttl::minutes(5).after(NOW));
+    assert!(exchange(&good, NOW).is_err());
+    assert!(exchange(&mint("other", "heads/main", true)?, NOW).is_err());
+    assert!(exchange(&mint("oak", "heads/topic", true)?, NOW).is_err());
+    assert!(exchange(&mint("oak", "heads/main", false)?, NOW).is_err());
+    assert!(exchange(&mint("oak", "heads/main", true)?, Ttl::hours(1).after(NOW)).is_err());
+    let impostor = JwtSigner::generate()?;
+    let forged = impostor.sign(&serde_json::json!({
+        "iss": "https://ci.example", "aud": "oak", "sub": "repo:acme/core:ref:heads/main",
+        "exp": 4_000_000_000i64, "trusted": "true",
+    }))?;
+    assert!(exchange(&forged, NOW).is_err());
+    Ok(())
+}
+
+#[test]
+fn changing_a_sealed_audit_entry_is_detected() -> TestResult {
+    let fx = Fixture::new()?;
+    let record = |n: usize| AuditRecord {
+        timestamp_ns: NOW,
+        actor: "alice".to_string(),
+        sponsor: "account:alice".to_string(),
+        token_id: String::new(),
+        action: format!("step-{n}"),
+        allowed: true,
+        detail: serde_json::Value::Null,
+    };
+    fx.catalog.transact(|tx| -> Result<(), StorageError> {
+        (0..1500).try_for_each(|n| write_audit(tx, "o_acme", &record(n)))
+    })?;
+    seal_audit_logs(&fx.catalog, fx.engine.keys(), NOW)?;
+    let verify =
+        || verify_audit_log(&fx.catalog, fx.engine.keys(), "o_acme");
+    let report = verify()?;
+    assert_eq!((report.sealed_entries, report.seals), (1500, 2));
+    fx.catalog
+        .transact(|tx| write_audit(tx, "o_acme", &record(1500)))?;
+    assert_eq!(verify()?.unsealed_entries, 1);
+    fx.catalog.transact(|tx| -> Result<(), StorageError> {
+        let key = format!("log.audit\0o_acme\0{:020}", 700);
+        tx.write_raw(key, Some(serde_json::to_vec(&record(9999))?));
+        Ok(())
+    })?;
+    assert!(matches!(verify(), Err(AuthError::AuditTampered { .. })));
+    Ok(())
+}
+
+#[test]
+fn repeated_bad_tokens_lock_an_address_out_only_for_a_while() -> TestResult {
+    let fx = Fixture::new()?;
+    let bad = |now| {
+        fx.engine.authenticate(
+            &Presented {
+                peer: "10.0.0.9",
+                bearer: Some("oak1_nonsense.nonsense"),
+                proof: None,
+                method: "GET",
+                path: "/",
+            },
+            now,
+        )
+    };
+    for _ in 0..64 {
+        assert!(matches!(bad(NOW), Err(AuthError::MalformedToken)));
+    }
+    assert!(matches!(bad(NOW), Err(AuthError::Quarantined)));
+    let later = Ttl::minutes(5).after(NOW);
+    assert!(matches!(bad(later), Err(AuthError::MalformedToken)));
+    assert!(fx.engine.denials().flush(&fx.catalog, NOW)? >= 1);
+    Ok(())
+}

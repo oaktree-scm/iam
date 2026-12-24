@@ -12,7 +12,7 @@ use crate::AuthError;
 pub const DPOP_SIGN_DOMAIN: &[u8] = b"oaktree.auth.dpop.v1";
 pub const HEADER_OAK_DPOP: &str = "x-oak-dpop";
 const DPOP_SHARDS: usize = 64;
-const MAX_NONCES_PER_SHARD: usize = 512;
+const FIRST_SWEEP: usize = 512;
 const DEFAULT_MAX_SKEW_NS: i64 = 60_000_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,9 +75,29 @@ impl DpopProof {
 
 type DpopNonceKey = ([u8; 16], [u8; 16]);
 
+#[derive(Default)]
+struct Seen {
+    proofs: HashMap<DpopNonceKey, i64>,
+    sweep_at: usize,
+}
+
+impl Seen {
+    fn is_new(&mut self, key: DpopNonceKey, made_ns: i64, cutoff_ns: i64) -> bool {
+        if self.proofs.len() >= self.sweep_at.max(FIRST_SWEEP) {
+            self.proofs.retain(|_, made| *made >= cutoff_ns);
+            self.sweep_at = self.proofs.len() * 2;
+        }
+        if self.proofs.get(&key).is_some_and(|made| *made >= cutoff_ns) {
+            return false;
+        }
+        self.proofs.insert(key, made_ns);
+        true
+    }
+}
+
 pub struct DpopVerifier {
     max_skew_ns: i64,
-    replay_shards: Vec<Mutex<HashMap<DpopNonceKey, i64>>>,
+    replay_shards: Vec<Mutex<Seen>>,
 }
 
 impl Default for DpopVerifier {
@@ -90,7 +110,7 @@ impl DpopVerifier {
     pub fn new(max_skew_ns: i64) -> Self {
         let mut replay_shards = Vec::with_capacity(DPOP_SHARDS);
         for _ in 0..DPOP_SHARDS {
-            replay_shards.push(Mutex::new(HashMap::new()));
+            replay_shards.push(Mutex::default());
         }
         Self {
             max_skew_ns: max_skew_ns.max(1_000_000_000),
@@ -139,7 +159,6 @@ impl DpopVerifier {
             return Err(AuthError::DpopInvalid("dpop bound token digest mismatch".to_string()));
         }
 
-
         let transcript = dpop_transcript(
             &proof.http_method.to_ascii_uppercase(),
             &proof.uri_path,
@@ -155,21 +174,10 @@ impl DpopVerifier {
             })?;
 
         let shard_idx = usize::from(proof.nonce[0]) & (DPOP_SHARDS - 1);
-        {
-            let mut map = self.replay_shards[shard_idx]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let cutoff = now_ns.saturating_sub(self.max_skew_ns.saturating_mul(2));
-            if map.len() >= MAX_NONCES_PER_SHARD {
-                map.retain(|_, ts| *ts >= cutoff);
-            }
-            let replay_key = (proof.public_key.key_id, proof.nonce);
-            if let Some(&prev_ts) = map.get(&replay_key)
-                && prev_ts >= cutoff
-            {
-                return Err(AuthError::DpopInvalid("dpop replay detected".to_string()));
-            }
-            map.insert(replay_key, proof.timestamp_ns);
+        let cutoff = now_ns.saturating_sub(self.max_skew_ns.saturating_mul(2));
+        let mut seen = self.replay_shards[shard_idx].lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.is_new((proof.public_key.key_id, proof.nonce), proof.timestamp_ns, cutoff) {
+            return Err(AuthError::DpopInvalid("dpop replay detected".to_string()));
         }
         Ok(())
     }
@@ -194,4 +202,22 @@ fn dpop_transcript(
         ],
     );
     digest.as_bytes().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proofs_are_remembered_while_they_count_and_forgotten_afterwards() {
+        const WINDOW: i64 = 1_000;
+        let mut seen = Seen::default();
+        let key = |turn: i64| ([1; 16], u128::from(turn.unsigned_abs()).to_le_bytes());
+        for now in 0..20_000 {
+            assert!(seen.is_new(key(now), now, now - WINDOW));
+            assert!(!seen.is_new(key(now), now, now - WINDOW));
+            assert!(!seen.is_new(key((now - WINDOW).max(0)), now, now - WINDOW));
+            assert!(seen.proofs.len() <= 3 * 1_001);
+        }
+    }
 }

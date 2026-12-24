@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use crate::AuthError;
 
 pub const DPOP_SIGN_DOMAIN: &[u8] = b"oaktree.auth.dpop.v1";
-pub const HEADER_OAK_DPOP: &str = "x-oak-dpop";
 const DPOP_SHARDS: usize = 64;
 const FIRST_SWEEP: usize = 512;
 const DEFAULT_MAX_SKEW_NS: i64 = 60_000_000_000;

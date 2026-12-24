@@ -1,6 +1,6 @@
 use oaktree_auth::*;
 use oaktree_core::{Changeset, ContributorRole, RepoPath};
-use oaktree_crypto::{HybridKeypair, JwkSet, JwtSigner, KeyRing};
+use oaktree_crypto::{HybridKeypair, JwkSet, JwtSigner, KeyRing, KeySet};
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -74,7 +74,7 @@ impl Fixture {
         let catalog = Arc::new(MvccCatalog::open(dir.path().join("catalog.redb"))?);
         let engine = AuthEngine::new(
             Arc::clone(&catalog),
-            Arc::new(KeyRing::single()?),
+            Arc::new(KeyRing::new(vec![Arc::new(KeySet::generate(1, 0)?)])?),
             Arc::new(Everyone),
             GcraConfig::default(),
         );

@@ -60,7 +60,6 @@ pub struct GcraRateLimiter {
     config: GcraConfig,
     emission_interval_ns: u64,
     delay_tolerance_ns: u64,
-    max_cells: usize,
     max_per_shard: usize,
     shards: Vec<Mutex<RateShard>>,
 }
@@ -86,14 +85,9 @@ impl GcraRateLimiter {
             config,
             emission_interval_ns,
             delay_tolerance_ns,
-            max_cells: max_per_shard * NUM_SHARDS,
             max_per_shard,
             shards,
         }
-    }
-
-    pub fn max_cells(&self) -> usize {
-        self.max_cells
     }
 
     pub fn is_quarantined(&self, subject: &str, now_ns: i64) -> bool {

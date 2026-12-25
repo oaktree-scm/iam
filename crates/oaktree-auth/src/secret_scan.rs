@@ -49,7 +49,6 @@ fn is_joined(byte: u8) -> bool {
 const CLOUD: &str = "a cloud access key";
 const PAYMENT: &str = "a payment key";
 const ACCESS: &str = "an access token";
-
 const SHAPES: [Shape; 18] = [
     shape(CLOUD, "AKIA", 20..=20, is_capital),
     shape(CLOUD, "ASIA", 20..=20, is_capital),

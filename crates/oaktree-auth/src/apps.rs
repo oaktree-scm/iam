@@ -1,69 +1,18 @@
-use crate::accounts::KeyProof;
+use crate::AuthError;
+use crate::accounts::{KeyProof, check_proof};
 use crate::clock::Ttl;
 use crate::engine::{AuthEngine, IssuedToken, NewToken};
 use crate::permissions::Permissions;
-use crate::token::{CapabilityToken, Narrowing, Subject};
-use crate::AuthError;
-use oaktree_core::RepoPath;
-use oaktree_crypto::{HybridKeypair, HybridPublicKey};
+use crate::token::{CapabilityToken, Narrow, Narrowing, Subject};
+use oaktree_crypto::HybridKeypair;
 use oaktree_storage::{StorageError, Transaction};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+pub use oaktree_api::apps::*;
 
 pub const APPS: &str = "sys.apps";
 const INSTALLATIONS: &str = "sys.installations";
 const INSTALLED_IN: &str = "sys.installations_by_org";
 const APP_DOMAIN: &[u8] = b"oaktree.app.installation.v2";
 pub const LONGEST_INSTALLATION_TOKEN: Ttl = Ttl::minutes(60);
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct App {
-    pub id: String,
-    pub owner_org_id: String,
-    pub display_name: String,
-    pub public_keys: Vec<HybridPublicKey>,
-    pub requested_permissions: Permissions,
-    pub created_at_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Installation {
-    pub id: String,
-    pub app_id: String,
-    pub org_id: String,
-    pub repo_ids: Option<Vec<String>>,
-    pub write_paths: Vec<RepoPath>,
-    pub permissions: Permissions,
-    pub suspended: bool,
-    pub created_at_ns: i64,
-}
-
-impl Installation {
-    pub fn covers_repo(&self, repo_id: &str) -> bool {
-        self.repo_ids
-            .as_ref()
-            .is_none_or(|ids| ids.iter().any(|id| id == repo_id))
-    }
-
-    fn limits(&self, repo_id: Option<String>) -> Result<Narrowing, AuthError> {
-        let only = match (&self.repo_ids, repo_id) {
-            (_, Some(wanted)) if self.covers_repo(&wanted) => Some(wanted),
-            (_, Some(_)) => {
-                return Err(AuthError::Refused(
-                    "the app is not installed on that repository".to_string(),
-                ));
-            }
-            (Some(ids), None) if ids.len() == 1 => ids.first().cloned(),
-            (_, None) => None,
-        };
-        Ok(Narrowing {
-            org_id: Some(self.org_id.clone()),
-            repo_id: only,
-            permissions: self.permissions,
-            write_paths: self.write_paths.clone(),
-        })
-    }
-}
 
 pub fn load_app(tx: &mut Transaction, id: &str) -> Result<App, AuthError> {
     tx.get(APPS, id)?
@@ -110,7 +59,7 @@ pub fn prove_installation(
     installation_id: &str,
     now_ns: i64,
 ) -> Result<KeyProof, AuthError> {
-    KeyProof::sign(APP_DOMAIN, installation_id, app_key, now_ns)
+    Ok(KeyProof::sign(APP_DOMAIN, installation_id, app_key, now_ns)?)
 }
 
 fn check_app(
@@ -129,8 +78,27 @@ fn check_app(
         .iter()
         .find(|key| key.key_id == proof.signature.key_id)
         .ok_or_else(refused)?;
-    proof.verify(tx, APP_DOMAIN, key, now_ns)?;
+    check_proof(proof, tx, APP_DOMAIN, key, now_ns)?;
     Ok((app, installation))
+}
+
+fn limits_of(installation: &Installation, repo_id: Option<String>) -> Result<Narrowing, AuthError> {
+    let only = match (&installation.repo_ids, repo_id) {
+        (_, Some(wanted)) if installation.covers_repo(&wanted) => Some(wanted),
+        (_, Some(_)) => {
+            return Err(AuthError::Refused(
+                "the app is not installed on that repository".to_string(),
+            ));
+        }
+        (Some(ids), None) if ids.len() == 1 => ids.first().cloned(),
+        (_, None) => None,
+    };
+    Ok(Narrowing {
+        org_id: Some(installation.org_id.clone()),
+        repo_id: only,
+        permissions: installation.permissions,
+        write_paths: installation.write_paths.clone(),
+    })
 }
 
 impl AuthEngine {
@@ -153,7 +121,7 @@ impl AuthEngine {
                 actor: format!("app:{}/{}", app.id, installation.id),
                 subject,
                 agent: None,
-                limits: installation.limits(repo_id)?,
+                limits: limits_of(&installation, repo_id)?,
                 via_installation: None,
                 bound_key_id: Some(proof.signature.key_id),
                 ttl: ttl.min(LONGEST_INSTALLATION_TOKEN),
@@ -177,7 +145,7 @@ impl AuthEngine {
             permissions: installation
                 .permissions
                 .without(Permissions::ACCOUNT.union(Permissions::PLATFORM)),
-            ..installation.limits(repo_id)?
+            ..limits_of(&installation, repo_id)?
         };
         self.issue(
             tx,

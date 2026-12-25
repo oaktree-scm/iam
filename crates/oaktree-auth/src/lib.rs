@@ -14,9 +14,10 @@ pub mod standing;
 pub mod token;
 
 pub use accounts::{
-    Account, AccountKey, AccountKind, DeviceLoginStarted, KeyProof, active_account,
-    approve_device_login, check_sign_in, consume_once, find_device_login, finish_device_login,
-    list_accounts, load_account, save_account, start_device_login, sweep_expired,
+    Account, AccountKey, AccountKind, DeviceLoginStarted, KeyProof, active_account, add_account_key,
+    approve_device_login, check_proof, check_sign_in, consume_once, find_device_login,
+    finish_device_login, list_accounts, load_account, save_account, start_device_login,
+    sweep_expired,
 };
 pub use apps::{
     APPS, App, Installation, LONGEST_INSTALLATION_TOKEN, delete_app, delete_installation,
@@ -36,23 +37,26 @@ pub use engine::{
 pub use keys::{add_key_set, change_root_key, open_key_ring, refresh_key_ring};
 pub use oidc::{
     FederationPolicy, Issuer, WorkloadClaims, WorkloadIdentity, delete_policy, issue_workload_jwt,
-    link_account, linked_account, list_policies, load_issuer, load_policy, save_issuer,
-    save_policy, verify_external_jwt,
+    link_account, linked_account, list_policies, load_issuer, load_policy, save_issuer, save_policy,
+    verify_external_jwt,
 };
 pub use permissions::*;
 pub use permit::{
-    AccountScope, Directory, Grant, Identity, OrgName, OrgRef, Permit, PlatformScope, RepoName,
-    RepoRef, Scope, TokenScope,
+    AccountScope, Directory, Grant, Granted, Identity, OrgName, OrgRef, Permit, PlatformScope,
+    RepoName, RepoRef, Scope, TokenScope,
 };
 pub use rate_limit::{GcraConfig, GcraRateLimiter, RateDecision};
 pub use secret_scan::{FoundSecret, SecretSearch};
 pub use standing::StandingOrder;
 pub use token::{
-    AgentPassport, CapabilityToken, JobIdentity, Narrowing, Subject, TOKEN_PREFIX, TokenClaims, random_id,
+    AgentPassport, CapabilityToken, JobIdentity, Narrow, Narrowing, Subject, TOKEN_PREFIX,
+    TokenClaims, random_id,
 };
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
+    #[error(transparent)]
+    Api(#[from] oaktree_api::ApiError),
     #[error(transparent)]
     Storage(#[from] oaktree_storage::StorageError),
     #[error(transparent)]

@@ -4,18 +4,18 @@ use crate::audit::DenialLog;
 use crate::clock::Ttl;
 use crate::dpop::{DpopVerifier, ProofKeyRequest};
 use crate::permissions::{Action, Permissions};
-use crate::permit::{Directory, Grant, Permit, Scope};
+use crate::permit::{Directory, Grant, Granted, Permit};
 use crate::rate_limit::{GcraConfig, GcraRateLimiter, RateDecision};
 use crate::token::{
-    AgentPassport, CapabilityToken, Narrowing, Subject, TokenClaims, random_id,
+    AgentPassport, CapabilityToken, Narrow, Narrowing, Subject, TokenClaims, random_id,
 };
-use oaktree_core::{Changeset, ContributorRole, validate_identifier};
+use oaktree_core::{Changeset, validate_identifier};
 use oaktree_crypto::{HybridPublicKey, KeyRing, SealedEnvelope};
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+pub use oaktree_api::tokens::*;
 
 const EPOCHS: &str = "sys.epochs";
 pub const REVOKED: &str = "sys.revoked_tokens";
@@ -48,44 +48,6 @@ pub struct NewToken {
     pub bound_key_id: Option<[u8; 16]>,
     pub ttl: Ttl,
     pub revocable_by: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct IssuedToken {
-    pub token: String,
-    pub token_id: String,
-    pub actor: String,
-    pub expires_at_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TokenRecord {
-    pub token_id: String,
-    pub actor: String,
-    pub permissions: Permissions,
-    pub ancestors: Vec<String>,
-    pub issued_at_ns: i64,
-    pub expires_at_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct AgentSpec {
-    pub name: String,
-    #[serde(default = "implementer")]
-    pub role: ContributorRole,
-    #[serde(default = "one_more_level")]
-    pub max_depth: u8,
-    pub model_id: Option<String>,
-    pub harness_id: Option<String>,
-    pub signing_key: Option<HybridPublicKey>,
-}
-
-fn implementer() -> ContributorRole {
-    ContributorRole::ImplementerAgent
-}
-
-fn one_more_level() -> u8 {
-    1
 }
 
 pub enum Binding {
@@ -316,7 +278,7 @@ impl AuthEngine {
         }
     }
 
-    pub fn authorize<A: Action, S: Scope>(
+    pub fn authorize<A: Action, S: Granted>(
         &self,
         tx: &mut Transaction,
         caller: &Caller,

@@ -97,7 +97,7 @@ impl Fixture {
                     created_at_ns: NOW,
                     managed_by: None,
                 };
-                account.add_key(AccountKey {
+                add_account_key(&mut account, AccountKey {
                     public_key: fixture.alice.public_key(),
                     label: "laptop".to_string(),
                     limits: Narrowing::unrestricted(Permissions::all()),

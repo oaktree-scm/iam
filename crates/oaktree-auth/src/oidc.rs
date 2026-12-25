@@ -2,16 +2,14 @@ use crate::AuthError;
 use crate::accounts::consume_once;
 use crate::clock::{Ttl, unix_seconds};
 use crate::engine::{AuthEngine, IssuedToken, NewToken};
-use crate::permissions::Permissions;
 use crate::token::{Narrowing, Subject, random_id};
 use globset::Glob;
-use oaktree_core::RepoPath;
 use oaktree_crypto::{HashDomain, JwkSet, JwtSigner, hash_chunks, verify_jwt};
 use oaktree_storage::{StorageError, Transaction};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+pub use oaktree_api::federation::*;
 
 const POLICIES: &str = "sys.oidc_policies";
 const ISSUERS: &str = "sys.oidc_issuers";
@@ -90,22 +88,6 @@ pub struct Issuer {
     pub authorization_endpoint: Option<String>,
     pub token_endpoint: Option<String>,
     pub fetched_at_ns: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct FederationPolicy {
-    pub id: String,
-    pub org_id: String,
-    pub issuer: String,
-    pub audience: String,
-    pub subject_pattern: String,
-    #[serde(default)]
-    pub required_claims: BTreeMap<String, String>,
-    pub repo_id: Option<String>,
-    pub permissions: Permissions,
-    #[serde(default)]
-    pub write_paths: Vec<RepoPath>,
-    pub longest_token: Ttl,
 }
 
 fn issuer_key(url: &str) -> String {

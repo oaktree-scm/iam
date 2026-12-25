@@ -1,14 +1,13 @@
 use crate::AuthError;
 use crate::permissions::Action;
 use crate::permit::{Permit, Scope};
-use oaktree_crypto::{
-    HashDomain, HybridSignature, KeyRing, ObjectId, hash_chunks,
-};
+use oaktree_crypto::{HashDomain, HybridSignature, KeyRing, ObjectId, hash_chunks};
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
+pub use oaktree_api::audit::*;
 
 const AUDIT_LOG: &str = "log.audit";
 const AUDIT_SEALS: &str = "log.audit_seals";
@@ -16,24 +15,6 @@ const AUDIT_OWNERS: &str = "log.audit_unsealed";
 const SEAL_DOMAIN: &[u8] = b"oaktree.audit.seal.v1";
 const PAGE: usize = 1000;
 const MOST_PENDING_DENIALS: usize = 10_000;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct AuditRecord {
-    pub timestamp_ns: i64,
-    pub actor: String,
-    pub sponsor: String,
-    pub token_id: String,
-    pub action: String,
-    pub allowed: bool,
-    pub detail: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct AuditEntry {
-    pub seq: u64,
-    #[serde(flatten)]
-    pub record: AuditRecord,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AuditSeal {
@@ -43,14 +24,6 @@ pub struct AuditSeal {
     pub digest: ObjectId,
     pub sealed_at_ns: i64,
     pub signature: HybridSignature,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct AuditVerification {
-    pub sealed_entries: u64,
-    pub unsealed_entries: u64,
-    pub seals: u64,
-    pub digest: ObjectId,
 }
 
 fn stream(owner: &str) -> String {

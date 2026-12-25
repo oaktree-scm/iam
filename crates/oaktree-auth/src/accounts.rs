@@ -83,7 +83,7 @@ impl Account {
 }
 
 pub fn load_account(tx: &mut Transaction, id: &str) -> Result<Option<Account>, StorageError> {
-    tx.get(ACCOUNTS, id)
+    tx.get_known(ACCOUNTS, id)
 }
 
 pub fn active_account(tx: &mut Transaction, id: &str) -> Result<Account, AuthError> {

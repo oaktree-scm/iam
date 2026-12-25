@@ -45,7 +45,7 @@ pub use permit::{
     RepoRef, Scope, TokenScope,
 };
 pub use rate_limit::{GcraConfig, GcraRateLimiter, RateDecision};
-pub use secret_scan::{SecretLeakFinding, SecretPushScanner};
+pub use secret_scan::{FoundSecret, find_secrets};
 pub use standing::StandingOrder;
 pub use token::{
     AgentPassport, CapabilityToken, JobIdentity, Narrowing, Subject, TOKEN_PREFIX, TokenClaims, random_id,
@@ -73,7 +73,7 @@ pub enum AuthError {
     DpopInvalid(String),
     #[error("the identity token was rejected: {0}")]
     OidcInvalid(String),
-    #[error("a secret was found and nothing was saved: {0}")]
+    #[error("nothing was saved, because {0}")]
     SecretLeakBlocked(String),
     #[error("no active account named '{0}'")]
     InvalidPrincipal(String),

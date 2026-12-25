@@ -11,6 +11,7 @@ workspace = true
 base64 = { workspace = true }
 globset = { workspace = true }
 hex = { workspace = true }
+memchr = { workspace = true }
 oaktree-core = { path = "../oaktree-core" }
 oaktree-crypto = { path = "../oaktree-crypto" }
 oaktree-storage = { path = "../oaktree-storage" }

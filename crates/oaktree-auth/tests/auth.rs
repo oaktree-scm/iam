@@ -524,3 +524,48 @@ fn repeated_bad_tokens_lock_an_address_out_only_for_a_while() -> TestResult {
     assert!(fx.engine.denials().flush(&fx.catalog, NOW)? >= 1);
     Ok(())
 }
+
+#[test]
+fn real_secrets_are_found_and_mentions_of_them_are_not() -> TestResult {
+    let fixture = Fixture::new()?;
+    let find = |text: &str| -> Vec<(usize, &'static str)> {
+        find_secrets(&fixture.engine, text.as_bytes()).iter().map(|one| (one.line, one.kind)).collect()
+    };
+    let (long, line) = ("aB3".repeat(20), "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(2));
+    let title = |word: &str| format!("-----{word} RSA PRIVATE KEY-----");
+    let (begin, end) = (title("BEGIN"), title("END"));
+    let secrets = [
+        (format!("x\nkey = \"AK{}\"\n", "IAZ7QX4M2K9PLTR5WD"), (2, "a cloud access key")),
+        (format!("AI{}{}", "za", &long[..35]), (1, "a cloud access key")),
+        (format!("a\nb\npay: sk{}{long}", "_live_"), (3, "a payment key")),
+        (format!("token=gh{}{}", "p_", &long[..36]), (1, "an access token")),
+        (format!("[xox{}{long}]", "b-"), (1, "an access token")),
+        (format!("\n{begin}\n{line}\n{end}\n"), (2, "a private key")),
+        (format!("{begin}\r\nProc-Type: 4,ENCRYPTED\r\n\r\n{line}\r\n{end}"), (1, "a private key")),
+        (format!("{{\"key\": \"{begin}\\n{line}\\n{end}\\n\"}}"), (1, "a private key")),
+        (format!("let key = \"{begin}\\n\" +\n  \"{line}\\n\";"), (1, "a private key")),
+    ];
+    for (text, wanted) in secrets {
+        assert_eq!(find(&text), [wanted], "{text}");
+    }
+    let mentions = [
+        format!("if line.contains(\"{begin}\") {{\n    return true;\n}}\n"),
+        format!("a key starts with {begin} and ends with {end}"),
+        format!("AK{}", "IAIOSFODNN7EXAMPLE"),
+        format!("{long}AK{}", "IAZ7QX4M2K9PLTR5WD"),
+        format!("AK{}{long}", "IAZ7QX4M2K9PLTR5WD"),
+        format!("gh{}xxxx or sk{}...", "p_", "_live_"),
+        format!("{TOKEN_PREFIX}{long}.{long}"),
+        begin.clone(),
+    ];
+    for text in mentions {
+        assert_eq!(find(&text), [], "{text}");
+    }
+    let token = fixture.sign_in("alice")?.token;
+    let found = find_secrets(&fixture.engine, format!("a\nexport T={token}.\n").as_bytes());
+    let id = fixture.engine.verify_token(&token, NOW + 1)?.claims.token_id.clone();
+    assert_eq!((found.len(), found[0].line, found[0].live_token_id.clone()), (1, 2, Some(id)));
+    let elsewhere = find_secrets(&Fixture::new()?.engine, token.as_bytes());
+    assert_eq!((elsewhere.len(), elsewhere[0].live_token_id.clone()), (1, None));
+    Ok(())
+}

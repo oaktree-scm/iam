@@ -1,111 +1,136 @@
 use crate::AuthEngine;
 use crate::token::{CapabilityToken, TOKEN_PREFIX};
-use oaktree_core::diff::split_lines_bytes;
-use serde::{Deserialize, Serialize};
+use memchr::memmem;
+use std::ops::RangeInclusive;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretLeakFinding {
-    pub path: String,
-    pub line_number: usize,
-    pub kind: String,
+const LONGEST: usize = 255;
+const SHORTEST_KEY_LINE: usize = 32;
+const KEY_START: &[u8] = b"-----BEGIN ";
+const KEY_TITLE: &[u8] = b"PRIVATE KEY-----";
+const LOOK_AHEAD: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundSecret {
+    pub line: usize,
+    pub kind: &'static str,
     pub live_token_id: Option<String>,
 }
 
-pub struct SecretPushScanner;
-
-impl SecretPushScanner {
-    pub fn scan(auth: &AuthEngine, path_label: &str, raw_bytes: &[u8]) -> Vec<SecretLeakFinding> {
-        let mut findings = Vec::new();
-
-        for (idx, line_bytes) in split_lines_bytes(raw_bytes).into_iter().enumerate() {
-            let line = String::from_utf8_lossy(line_bytes);
-            let line_no = idx + 1;
-
-            let mut search_slice = line.as_ref();
-            while let Some(pos) = search_slice.find(TOKEN_PREFIX) {
-                let tail = &search_slice[pos..];
-                let tok_len = tail
-                    .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
-                    .unwrap_or(tail.len());
-                let candidate = &tail[..tok_len];
-                if candidate.len() >= 48 {
-                    let live_id = CapabilityToken::decode_unverified(candidate)
-                        .ok()
-                        .filter(|t| t.verify_signature(auth.keys()).is_ok())
-                        .map(|t| t.claims.token_id);
-                    findings.push(SecretLeakFinding {
-                        path: path_label.to_string(),
-                        line_number: line_no,
-                        kind: "oaktree_capability_token".to_string(),
-                        live_token_id: live_id,
-                    });
-                }
-                search_slice = &tail[tok_len.max(TOKEN_PREFIX.len())..];
-            }
-
-            if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
-                findings.push(SecretLeakFinding {
-                    path: path_label.to_string(),
-                    line_number: line_no,
-                    kind: "private_key_pem".to_string(),
-                    live_token_id: None,
-                });
-            }
-
-            if contains_prefixed_token(&line, "AKIA", 20, |c| {
-                c.is_ascii_uppercase() || c.is_ascii_digit()
-            }) {
-                findings.push(SecretLeakFinding {
-                    path: path_label.to_string(),
-                    line_number: line_no,
-                    kind: "aws_access_key_id".to_string(),
-                    live_token_id: None,
-                });
-            }
-
-            if contains_prefixed_token(&line, "ghp_", 36, |c| c.is_ascii_alphanumeric())
-                || contains_prefixed_token(&line, "github_pat_", 40, |c| {
-                    c.is_ascii_alphanumeric() || c == '_'
-                })
-            {
-                findings.push(SecretLeakFinding {
-                    path: path_label.to_string(),
-                    line_number: line_no,
-                    kind: "external_vcs_pat".to_string(),
-                    live_token_id: None,
-                });
-            }
-
-            if contains_prefixed_token(&line, "sk_live_", 32, |c| c.is_ascii_alphanumeric()) {
-                findings.push(SecretLeakFinding {
-                    path: path_label.to_string(),
-                    line_number: line_no,
-                    kind: "stripe_live_secret_key".to_string(),
-                    live_token_id: None,
-                });
-            }
-        }
-
-        findings
-    }
+struct Shape {
+    kind: &'static str,
+    start: &'static str,
+    length: RangeInclusive<usize>,
+    fits: fn(u8) -> bool,
 }
 
-fn contains_prefixed_token<F>(line: &str, prefix: &str, min_total_len: usize, valid_char: F) -> bool
-where
-    F: Fn(char) -> bool,
-{
-    let mut rest = line;
-    while let Some(idx) = rest.find(prefix) {
-        let after_prefix = &rest[idx + prefix.len()..];
-        let tail_len = after_prefix
-            .chars()
-            .take_while(|c| valid_char(*c))
-            .map(char::len_utf8)
-            .sum::<usize>();
-        if prefix.len() + tail_len >= min_total_len {
-            return true;
+const fn shape(
+    kind: &'static str,
+    start: &'static str,
+    length: RangeInclusive<usize>,
+    fits: fn(u8) -> bool,
+) -> Shape {
+    Shape { kind, start, length, fits }
+}
+
+fn is_plain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+}
+
+fn is_capital(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte.is_ascii_digit()
+}
+
+fn is_joined(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+const CLOUD: &str = "a cloud access key";
+const PAYMENT: &str = "a payment key";
+const ACCESS: &str = "an access token";
+
+const SHAPES: [Shape; 18] = [
+    shape(CLOUD, "AKIA", 20..=20, is_capital),
+    shape(CLOUD, "ASIA", 20..=20, is_capital),
+    shape(CLOUD, "AIza", 39..=39, is_joined),
+    shape(PAYMENT, "sk_live_", 32..=LONGEST, is_joined),
+    shape(PAYMENT, "rk_live_", 32..=LONGEST, is_joined),
+    shape(ACCESS, "ghp_", 40..=LONGEST, is_joined),
+    shape(ACCESS, "gho_", 40..=LONGEST, is_joined),
+    shape(ACCESS, "ghu_", 40..=LONGEST, is_joined),
+    shape(ACCESS, "ghs_", 40..=LONGEST, is_joined),
+    shape(ACCESS, "ghr_", 40..=LONGEST, is_joined),
+    shape(ACCESS, "github_pat_", 40..=LONGEST, is_joined),
+    shape(ACCESS, "glpat-", 26..=LONGEST, is_joined),
+    shape(ACCESS, "npm_", 40..=40, is_joined),
+    shape(ACCESS, "sk-ant-", 40..=LONGEST, is_joined),
+    shape(ACCESS, "xoxb-", 30..=LONGEST, is_joined),
+    shape(ACCESS, "xoxp-", 30..=LONGEST, is_joined),
+    shape(ACCESS, "xoxa-", 30..=LONGEST, is_joined),
+    shape(ACCESS, "xoxs-", 30..=LONGEST, is_joined),
+];
+
+fn starts_a_word(bytes: &[u8], at: usize) -> bool {
+    at.checked_sub(1).is_none_or(|before| !is_joined(bytes[before]))
+}
+
+fn run(bytes: &[u8], fits: fn(u8) -> bool) -> &[u8] {
+    let length = bytes.iter().take_while(|byte| fits(**byte)).count();
+    &bytes[..length]
+}
+
+fn has_shape(rest: &[u8], shape: &Shape) -> bool {
+    let word = run(rest, shape.fits);
+    let is_whole = rest.get(word.len()).is_none_or(|next| !is_plain(*next));
+    is_whole && shape.length.contains(&word.len()) && !word.ends_with(b"EXAMPLE")
+}
+
+fn holds_a_key(rest: &[u8]) -> bool {
+    let near = &rest[..rest.len().min(LOOK_AHEAD)];
+    let Some(title) = memmem::find(&near[..near.len().min(64)], KEY_TITLE) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&near[title + KEY_TITLE.len()..]);
+    let text = text.replace("\\n", "\n").replace("\\r", "");
+    let is_wrapping = |ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '+' | ',' | ';' | '\\');
+    let mut lines = text.lines().map(|line| line.trim_matches(is_wrapping));
+    lines
+        .find(|line| !line.is_empty() && !line.contains(':'))
+        .is_some_and(|line| run(line.as_bytes(), |b| is_plain(b) || b"+/=".contains(&b)).len() >= SHORTEST_KEY_LINE)
+}
+
+fn own_token(auth: &AuthEngine, rest: &[u8]) -> Option<Option<String>> {
+    let word = run(rest, |byte| is_joined(byte) || byte == b'.');
+    let word = std::str::from_utf8(word).ok()?;
+    let token = CapabilityToken::decode_unverified(word.trim_end_matches('.')).ok()?;
+    Some(token.verify_signature(auth.keys()).is_ok().then_some(token.claims.token_id))
+}
+
+pub fn find_secrets(auth: &AuthEngine, bytes: &[u8]) -> Vec<FoundSecret> {
+    let mut found = Vec::new();
+    for at in memmem::find_iter(bytes, TOKEN_PREFIX) {
+        if let Some(live) = own_token(auth, &bytes[at..]) {
+            found.push((at, "an Oak token", live));
         }
-        rest = &rest[idx + prefix.len()..];
     }
-    false
+    for at in memmem::find_iter(bytes, KEY_START) {
+        if holds_a_key(&bytes[at..]) {
+            found.push((at, "a private key", None));
+        }
+    }
+    for shape in &SHAPES {
+        for at in memmem::find_iter(bytes, shape.start) {
+            if starts_a_word(bytes, at) && has_shape(&bytes[at..], shape) {
+                found.push((at, shape.kind, None));
+            }
+        }
+    }
+    found.sort_by_key(|(at, ..)| *at);
+    found
+        .into_iter()
+        .map(|(at, kind, live_token_id)| FoundSecret {
+            line: 1 + memchr::memchr_iter(b'\n', &bytes[..at]).count(),
+            kind,
+            live_token_id,
+        })
+        .collect()
 }

@@ -31,7 +31,7 @@ pub use clock::{Ttl, unix_seconds};
 pub use dpop::{DpopProof, ProofKey, ProofKeyRequest};
 pub use engine::{
     AgentSpec, AuthEngine, Binding, Caller, Delegation, IssuedToken, NewToken, Presented,
-    TOKEN_RECORDS, TokenRecord, account_key_name,
+    TOKEN_RECORDS, TokenRecord, account_key_name, require_signature,
 };
 pub use keys::{add_key_set, change_root_key, open_key_ring, refresh_key_ring};
 pub use oidc::{

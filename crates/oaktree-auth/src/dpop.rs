@@ -4,7 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oaktree_crypto::{
     CryptoError, HashDomain, HybridKemKeypair, HybridKemPublicKey, HybridKeypair, HybridPublicKey,
-    HybridSignature, KeyRing, KeySet, ObjectId, SealedEnvelope, constant_time_eq, fill_random,
+    HybridSignature, KeyRing, ObjectId, SealedEnvelope, constant_time_eq, fill_random,
     hash_chunks, hash_domain, keyed_mac_chunks,
 };
 use schemars::JsonSchema;
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::ZeroizeOnDrop;
 use crate::AuthError;
 use crate::engine::Presented;
-use crate::token::{CapabilityToken, TokenClaims};
+use crate::token::CapabilityToken;
 
 pub const DPOP_SIGN_DOMAIN: &[u8] = b"oaktree.auth.dpop.v1";
 const PROOF_KEY_DOMAIN: &[u8] = b"oaktree.auth.proof_key.v1";
@@ -113,9 +113,10 @@ impl ProofKeyRequest {
 
     pub(crate) fn answer(
         &self,
-        claims: &TokenClaims,
-        keys: &KeySet,
+        token: &CapabilityToken,
+        keys: &KeyRing,
     ) -> Result<SealedEnvelope, AuthError> {
+        let claims = &token.claims;
         let key_id = claims
             .bound_key_id
             .filter(|key_id| constant_time_eq(key_id, &self.public_key.key_id))
@@ -123,16 +124,18 @@ impl ProofKeyRequest {
         self.public_key
             .verify(PROOF_KEY_DOMAIN, &asking(&claims.token_id, &self.seal_to), &self.signature)
             .map_err(|_| AuthError::ImpersonationBlocked(claims.actor.clone()))?;
-        let key = ProofKey::derive(keys, &key_id, &claims.token_id);
+        let key = ProofKey::of(token, &key_id, keys)?;
         Ok(self.seal_to.seal(claims.token_id.as_bytes(), &key.0)?)
     }
 }
 
 impl ProofKey {
-    fn derive(keys: &KeySet, key_id: &[u8; 16], token_id: &str) -> Self {
-        let seed = keys.signer.export_seed_bytes();
+    fn of(token: &CapabilityToken, key_id: &[u8; 16], keys: &KeyRing) -> Result<Self, AuthError> {
+        let issuer = keys.trusted_signer(&token.signature.key_id).ok_or(CryptoError::SignatureVerificationFailed)?;
+        let seed = issuer.signer.export_seed_bytes();
         let master = hash_chunks(HashDomain::Token, &[PROOF_KEY_DOMAIN, &seed]);
-        Self(keyed_mac_chunks(master.as_bytes(), &[key_id, token_id.as_bytes()]))
+        let parts: [&[u8]; 2] = [key_id, token.claims.token_id.as_bytes()];
+        Ok(Self(keyed_mac_chunks(master.as_bytes(), &parts)))
     }
 
     pub fn open(
@@ -234,12 +237,12 @@ impl DpopVerifier {
     pub fn verify_proof(
         &self,
         keys: &KeyRing,
-        claims: &TokenClaims,
+        token: &CapabilityToken,
         presented: &Presented<'_>,
         token_wire: &str,
         now_ns: i64,
     ) -> Result<(), AuthError> {
-        let Some(key_id) = &claims.bound_key_id else {
+        let Some(key_id) = &token.claims.bound_key_id else {
             return Ok(());
         };
         let refused = |reason: &str| AuthError::DpopInvalid(reason.to_string());
@@ -256,11 +259,8 @@ impl DpopVerifier {
             let proof = QuickProof::read(quick).ok_or_else(|| refused("malformed x-oak-dpop proof"))?;
             self.check_time(proof.timestamp_ns, now_ns)?;
             let transcript = transcript(proof.timestamp_ns, &proof.nonce);
-            let is_right = keys.trusted().any(|set| {
-                let key = ProofKey::derive(&set, key_id, &claims.token_id);
-                constant_time_eq(&keyed_mac_chunks(&key.0, &[&transcript]), &proof.mac)
-            });
-            if !is_right {
+            let key = ProofKey::of(token, key_id, keys)?;
+            if !constant_time_eq(&keyed_mac_chunks(&key.0, &[&transcript]), &proof.mac) {
                 return Err(refused("dpop proof does not match this request and token"));
             }
             (proof.timestamp_ns, proof.nonce)

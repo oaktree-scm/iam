@@ -855,7 +855,7 @@ fn a_quick_proof_key_ends_with_its_token_and_with_the_servers_keys() -> TestResu
     fx.engine.keys().replace(vec![Arc::clone(&new), old])?;
     assert!(works(&token, &key)?);
     let later = quick_key(&fx, &token, &fx.alice)?;
-    assert!(works(&token, &later)?);
+    assert!(later == key, "nodes that have not seen the new keys yet would refuse it");
 
     let second = fx.sign_in("alice")?;
     let second_key = quick_key(&fx, &second, &fx.alice)?;

@@ -161,6 +161,16 @@ pub struct AuthEngine {
     denials: DenialLog,
 }
 
+pub fn require_signature(changeset: &Changeset, is_required: bool) -> Result<(), AuthError> {
+    if is_required && changeset.signature.is_none() {
+        return Err(AuthError::Refused(format!(
+            "this repository only accepts signed changes, and one by '{}' is unsigned",
+            changeset.author
+        )));
+    }
+    Ok(())
+}
+
 impl AuthEngine {
     pub fn new(
         catalog: Arc<MvccCatalog>,
@@ -246,7 +256,7 @@ impl AuthEngine {
     ) -> Result<Caller, AuthError> {
         let wire = presented.bearer.ok_or(AuthError::MissingToken)?;
         let token = self.verify_token(wire, now_ns)?;
-        self.proofs.verify_proof(&self.keys, &token.claims, presented, wire, now_ns)?;
+        self.proofs.verify_proof(&self.keys, &token, presented, wire, now_ns)?;
         Ok(Caller {
             token,
             peer: presented.peer.to_string(),
@@ -446,7 +456,7 @@ impl AuthEngine {
         token: &CapabilityToken,
         request: &ProofKeyRequest,
     ) -> Result<SealedEnvelope, AuthError> {
-        request.answer(&token.claims, &self.keys.current())
+        request.answer(token, &self.keys)
     }
 
     pub fn issue_for_account(
@@ -561,14 +571,12 @@ impl AuthEngine {
                 .verify_signature(&key.public_key)
                 .map_err(|_| AuthError::ImpersonationBlocked(author.clone()))?;
             Some(key.public_key)
-        } else if signature_required {
-            return Err(AuthError::Refused(format!(
-                "this repository only accepts signed changes, and one by '{author}' is unsigned"
-            )));
-        } else if author == submitter {
-            None
         } else {
-            return Err(AuthError::ImpersonationBlocked(author.clone()));
+            require_signature(changeset, signature_required)?;
+            if author != submitter {
+                return Err(AuthError::ImpersonationBlocked(author.clone()));
+            }
+            None
         };
         for contributor in changeset.decode_contributors()? {
             let name = &contributor.contribution.contributor_id;

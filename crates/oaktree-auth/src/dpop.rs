@@ -333,6 +333,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_proof_counts_up_to_the_last_moment_and_not_after_it() {
+        let verifier = DpopVerifier::default();
+        let made = 5 * DEFAULT_MAX_SKEW_NS;
+        for (away, counts) in [(0, true), (DEFAULT_MAX_SKEW_NS, true), (DEFAULT_MAX_SKEW_NS + 1, false)] {
+            assert_eq!(verifier.check_time(made, made + away).is_ok(), counts, "{away} later");
+            assert_eq!(verifier.check_time(made, made - away).is_ok(), counts, "{away} earlier");
+        }
+    }
+
+    #[test]
     fn proofs_are_remembered_while_they_count_and_forgotten_afterwards() {
         const WINDOW: i64 = 1_000;
         let mut seen = Seen::default();

@@ -1,18 +1,16 @@
 use crate::AuthError;
-use crate::permit::Identity;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use oaktree_api::tokens::split_token;
 use oaktree_core::RepoPath;
 use oaktree_crypto::{
     HashDomain, HybridSignature, KeyRing, KeySet, constant_time_eq, hash_domain, keyed_mac_chunks,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 pub use oaktree_api::identity::*;
+pub use oaktree_api::tokens::{TOKEN_PREFIX, TokenClaims};
 
-pub const TOKEN_PREFIX: &str = "oak1_";
 const TOKEN_DOMAIN: &[u8] = b"oaktree.capability.token.v2";
-const LARGEST_TOKEN: usize = 65_536;
 const HEADER_BYTES: usize = 40;
 
 pub trait Narrow: Sized {
@@ -103,32 +101,6 @@ fn overlap_paths(left: &[RepoPath], right: &[RepoPath]) -> Result<Vec<RepoPath>,
     Ok(shared)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenClaims {
-    pub token_id: String,
-    pub subject: Subject,
-    pub actor: String,
-    pub agent: Option<AgentPassport>,
-    pub limits: Narrowing,
-    pub via_installation: Option<String>,
-    #[serde(with = "oaktree_crypto::encoding::key_id::optional")]
-    pub bound_key_id: Option<[u8; 16]>,
-    pub issued_at_ns: i64,
-    pub expires_at_ns: i64,
-    pub ancestors: Vec<String>,
-    pub epochs: BTreeMap<String, u64>,
-}
-
-impl TokenClaims {
-    pub fn identity(&self) -> Identity<'_> {
-        Identity {
-            subject: &self.subject,
-            agent: self.agent.as_ref(),
-            via_installation: self.via_installation.as_deref(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityToken {
     pub claims: TokenClaims,
@@ -215,10 +187,7 @@ fn gate_key(keys: &KeySet) -> [u8; 32] {
 }
 
 fn split_wire(wire: &str) -> Result<(&str, &str), AuthError> {
-    wire.strip_prefix(TOKEN_PREFIX)
-        .filter(|rest| rest.len() <= LARGEST_TOKEN)
-        .and_then(|rest| rest.split_once('.'))
-        .ok_or(AuthError::MalformedToken)
+    split_token(wire).ok_or(AuthError::MalformedToken)
 }
 
 fn decode_body(body: &str) -> Result<CapabilityToken, AuthError> {

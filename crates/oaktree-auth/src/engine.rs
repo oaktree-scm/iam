@@ -2,13 +2,11 @@ use crate::AuthError;
 use crate::accounts::{Account, AccountKey, active_account, load_account};
 use crate::audit::DenialLog;
 use crate::clock::Ttl;
-use crate::dpop::{DpopVerifier, ProofKeyRequest};
+use crate::dpop::{DpopVerifier, ProofKeyRequest, answer};
 use crate::permissions::{Action, Permissions};
 use crate::permit::{Directory, Grant, Granted, Permit};
 use crate::rate_limit::{GcraConfig, GcraRateLimiter, RateDecision};
-use crate::token::{
-    AgentPassport, CapabilityToken, Narrow, Narrowing, Subject, TokenClaims, random_id,
-};
+use crate::token::{AgentPassport, CapabilityToken, Narrow, Narrowing, Subject, random_id};
 use oaktree_core::{Changeset, validate_identifier};
 use oaktree_crypto::{HybridPublicKey, KeyRing, SealedEnvelope};
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
@@ -294,7 +292,7 @@ impl AuthEngine {
         let deny = |reason: &str| {
             self.denials.note(&claims.actor, &A::NEEDS.to_string(), reason);
         };
-        let grant = S::grant(self.directory.as_ref(), tx, &claims.identity(), name)
+        let grant = S::grant(self.directory.as_ref(), tx, &claims.into(), name)
             .inspect_err(|e| deny(&e.to_string()))?;
         let refused = |grant: &Grant<S>| match grant.target.org_id() {
             Some(_) => AuthError::NotVisible(S::describe(name)),
@@ -418,7 +416,7 @@ impl AuthEngine {
         token: &CapabilityToken,
         request: &ProofKeyRequest,
     ) -> Result<SealedEnvelope, AuthError> {
-        request.answer(token, &self.keys)
+        answer(request, token, &self.keys)
     }
 
     pub fn issue_for_account(

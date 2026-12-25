@@ -4,14 +4,12 @@ use crate::clock::Ttl;
 use crate::engine::{AuthEngine, IssuedToken, NewToken};
 use crate::permissions::Permissions;
 use crate::token::{CapabilityToken, Narrow, Narrowing, Subject};
-use oaktree_crypto::HybridKeypair;
 use oaktree_storage::{StorageError, Transaction};
 pub use oaktree_api::apps::*;
 
 pub const APPS: &str = "sys.apps";
 const INSTALLATIONS: &str = "sys.installations";
 const INSTALLED_IN: &str = "sys.installations_by_org";
-const APP_DOMAIN: &[u8] = b"oaktree.app.installation.v2";
 pub const LONGEST_INSTALLATION_TOKEN: Ttl = Ttl::minutes(60);
 
 pub fn load_app(tx: &mut Transaction, id: &str) -> Result<App, AuthError> {
@@ -52,14 +50,6 @@ pub fn list_installations(
 ) -> Result<Vec<Installation>, AuthError> {
     let ids: Vec<(String, String)> = tx.list(INSTALLED_IN, &format!("{org_id}/"), None, 1000)?;
     ids.iter().map(|(_, id)| load_installation(tx, id)).collect()
-}
-
-pub fn prove_installation(
-    app_key: &HybridKeypair,
-    installation_id: &str,
-    now_ns: i64,
-) -> Result<KeyProof, AuthError> {
-    Ok(KeyProof::sign(APP_DOMAIN, installation_id, app_key, now_ns)?)
 }
 
 fn check_app(

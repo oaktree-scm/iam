@@ -1,6 +1,7 @@
 use crate::AuthError;
 use crate::permissions::{Action, Permissions};
 use crate::token::{AgentPassport, CapabilityToken, Subject};
+use crate::token::TokenClaims;
 use oaktree_core::RepoPath;
 use oaktree_storage::Transaction;
 use std::marker::PhantomData;
@@ -30,6 +31,16 @@ pub struct Identity<'a> {
     pub subject: &'a Subject,
     pub agent: Option<&'a AgentPassport>,
     pub via_installation: Option<&'a str>,
+}
+
+impl<'a> From<&'a TokenClaims> for Identity<'a> {
+    fn from(claims: &'a TokenClaims) -> Self {
+        Self {
+            subject: &claims.subject,
+            agent: claims.agent.as_ref(),
+            via_installation: claims.via_installation.as_deref(),
+        }
+    }
 }
 
 pub trait Directory: Send + Sync {

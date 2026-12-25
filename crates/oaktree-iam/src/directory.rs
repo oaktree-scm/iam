@@ -394,7 +394,7 @@ pub fn permissions_on(
     if outside(&claims.limits.org_id, repo.org_id) || outside(&claims.limits.repo_id, repo.id) {
         return Ok(Permissions::NONE);
     }
-    let grant = grant_on(tx, &claims.identity(), repo)?;
+    let grant = grant_on(tx, &claims.into(), repo)?;
     Ok(grant.permissions.intersect(claims.limits.permissions))
 }
 

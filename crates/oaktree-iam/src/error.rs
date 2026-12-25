@@ -75,6 +75,7 @@ pub fn auth_kind(error: &AuthError) -> ErrorKind {
         AuthError::Crypto(_) | AuthError::Json(_) | AuthError::AuditTampered { .. } => {
             ErrorKind::Internal
         }
+        AuthError::Api(ApiError::Crypto(_) | ApiError::Json(_)) => ErrorKind::Internal,
         AuthError::Api(inner) => inner.kind(),
         AuthError::Core(_) | AuthError::InvalidAttenuation(_) => ErrorKind::Invalid,
         AuthError::MissingToken
@@ -106,5 +107,19 @@ impl IamError {
             Self::Conflict(_) => ErrorKind::Conflict,
             Self::Unavailable(_) => ErrorKind::Unavailable,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oaktree_crypto::CryptoError;
+
+    #[test]
+    fn trouble_on_our_side_is_never_blamed_on_the_caller() {
+        let failed = || CryptoError::InvalidSecretKey;
+        assert_eq!(auth_kind(&AuthError::Crypto(failed())), ErrorKind::Internal);
+        let through_the_contract = AuthError::Api(ApiError::Crypto(failed()));
+        assert_eq!(auth_kind(&through_the_contract), ErrorKind::Internal);
     }
 }

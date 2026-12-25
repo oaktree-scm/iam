@@ -738,7 +738,7 @@ fn quick_key(
     let ours = HybridKemKeypair::generate()?;
     let request = ProofKeyRequest::sign(signer, &token.token, ours.public_key())?;
     let sealed = fx.engine.proof_key(&fx.caller(token)?.token, &request)?;
-    ProofKey::open(&token.token, &ours, &sealed)
+    Ok(ProofKey::open(&token.token, &ours, &sealed)?)
 }
 
 fn present(

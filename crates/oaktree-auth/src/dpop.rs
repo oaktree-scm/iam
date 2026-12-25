@@ -1,192 +1,47 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use oaktree_crypto::{
-    CryptoError, HashDomain, HybridKemKeypair, HybridKemPublicKey, HybridKeypair, HybridPublicKey,
-    HybridSignature, KeyRing, ObjectId, SealedEnvelope, constant_time_eq, fill_random,
-    hash_chunks, hash_domain, keyed_mac_chunks,
-};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use zeroize::ZeroizeOnDrop;
 use crate::AuthError;
 use crate::engine::Presented;
 use crate::token::CapabilityToken;
+use oaktree_api::proof::{
+    DPOP_SIGN_DOMAIN, PROOF_KEY_DOMAIN, QUICK_PREFIX, QuickProof, dpop_transcript,
+};
+use oaktree_crypto::{
+    CryptoError, HashDomain, KeyRing, SealedEnvelope, constant_time_eq, hash_chunks, hash_domain,
+    keyed_mac_chunks,
+};
+use std::collections::HashMap;
+use std::sync::Mutex;
+pub use oaktree_api::proof::{DpopProof, ProofKey, ProofKeyRequest};
 
-pub const DPOP_SIGN_DOMAIN: &[u8] = b"oaktree.auth.dpop.v1";
-const PROOF_KEY_DOMAIN: &[u8] = b"oaktree.auth.proof_key.v1";
-const QUICK_PREFIX: &str = "k1.";
-const QUICK_BYTES: usize = 56;
 const DPOP_SHARDS: usize = 64;
 const FIRST_SWEEP: usize = 512;
 const DEFAULT_MAX_SKEW_NS: i64 = 60_000_000_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DpopProof {
-    pub http_method: String,
-    pub uri_path: String,
-    pub timestamp_ns: i64,
-    pub nonce: [u8; 16],
-    pub token_wire_digest: ObjectId,
-    pub public_key: HybridPublicKey,
-    pub signature: HybridSignature,
+fn proof_key(
+    token: &CapabilityToken,
+    key_id: &[u8; 16],
+    keys: &KeyRing,
+) -> Result<ProofKey, AuthError> {
+    let issuer = keys.trusted_signer(&token.signature.key_id).ok_or(CryptoError::SignatureVerificationFailed)?;
+    let seed = issuer.signer.export_seed_bytes();
+    let master = hash_chunks(HashDomain::Token, &[PROOF_KEY_DOMAIN, &seed]);
+    let parts: [&[u8]; 2] = [key_id, token.claims.token_id.as_bytes()];
+    Ok(ProofKey::new(keyed_mac_chunks(master.as_bytes(), &parts)))
 }
 
-impl DpopProof {
-    pub fn create(
-        signer: &HybridKeypair,
-        http_method: &str,
-        uri_path: &str,
-        token_wire: &str,
-        timestamp_ns: i64,
-    ) -> Result<Self, AuthError> {
-        let mut nonce = [0u8; 16];
-        fill_random(&mut nonce)?;
-        let method_upper = http_method.to_ascii_uppercase();
-        let token_wire_digest = hash_domain(HashDomain::Token, token_wire.as_bytes());
-        let transcript = dpop_transcript(
-            &method_upper,
-            uri_path,
-            timestamp_ns,
-            &nonce,
-            &token_wire_digest,
-        );
-        let signature = signer.sign(DPOP_SIGN_DOMAIN, &transcript);
-        Ok(Self {
-            http_method: method_upper,
-            uri_path: uri_path.to_string(),
-            timestamp_ns,
-            nonce,
-            token_wire_digest,
-            public_key: signer.public_key(),
-            signature,
-        })
-    }
-
-    pub fn encode_header(&self) -> Result<String, AuthError> {
-        let raw = serde_json::to_vec(self)?;
-        Ok(URL_SAFE_NO_PAD.encode(raw))
-    }
-
-    pub fn decode_header(header_val: &str) -> Result<Self, AuthError> {
-        if header_val.len() > 65_536 {
-            return Err(AuthError::MalformedToken);
-        }
-        let raw = URL_SAFE_NO_PAD
-            .decode(header_val.trim())
-            .map_err(|_| AuthError::MalformedToken)?;
-        serde_json::from_slice(&raw).map_err(|_| AuthError::MalformedToken)
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
-#[serde(transparent)]
-pub struct ProofKey(#[serde(with = "oaktree_crypto::encoding")] [u8; 32]);
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct ProofKeyRequest {
-    pub public_key: HybridPublicKey,
-    pub seal_to: HybridKemPublicKey,
-    pub signature: HybridSignature,
-}
-
-fn asking(token_id: &str, seal_to: &HybridKemPublicKey) -> Vec<u8> {
-    let parts = [token_id.as_bytes(), &seal_to.x25519_pub, &seal_to.ml_kem_768_ek];
-    hash_chunks(HashDomain::Token, &parts).as_bytes().to_vec()
-}
-
-impl ProofKeyRequest {
-    pub fn sign(
-        signer: &HybridKeypair,
-        token_wire: &str,
-        seal_to: &HybridKemPublicKey,
-    ) -> Result<Self, AuthError> {
-        let token = CapabilityToken::decode_unverified(token_wire)?;
-        let message = asking(&token.claims.token_id, seal_to);
-        Ok(Self {
-            public_key: signer.public_key(),
-            seal_to: seal_to.clone(),
-            signature: signer.sign(PROOF_KEY_DOMAIN, &message),
-        })
-    }
-
-    pub(crate) fn answer(
-        &self,
-        token: &CapabilityToken,
-        keys: &KeyRing,
-    ) -> Result<SealedEnvelope, AuthError> {
-        let claims = &token.claims;
-        let key_id = claims
-            .bound_key_id
-            .filter(|key_id| constant_time_eq(key_id, &self.public_key.key_id))
-            .ok_or_else(|| AuthError::Refused("this token isn't bound to that key".to_string()))?;
-        self.public_key
-            .verify(PROOF_KEY_DOMAIN, &asking(&claims.token_id, &self.seal_to), &self.signature)
-            .map_err(|_| AuthError::ImpersonationBlocked(claims.actor.clone()))?;
-        let key = ProofKey::of(token, &key_id, keys)?;
-        Ok(self.seal_to.seal(claims.token_id.as_bytes(), &key.0)?)
-    }
-}
-
-impl ProofKey {
-    fn of(token: &CapabilityToken, key_id: &[u8; 16], keys: &KeyRing) -> Result<Self, AuthError> {
-        let issuer = keys.trusted_signer(&token.signature.key_id).ok_or(CryptoError::SignatureVerificationFailed)?;
-        let seed = issuer.signer.export_seed_bytes();
-        let master = hash_chunks(HashDomain::Token, &[PROOF_KEY_DOMAIN, &seed]);
-        let parts: [&[u8]; 2] = [key_id, token.claims.token_id.as_bytes()];
-        Ok(Self(keyed_mac_chunks(master.as_bytes(), &parts)))
-    }
-
-    pub fn open(
-        token_wire: &str,
-        ours: &HybridKemKeypair,
-        sealed: &SealedEnvelope,
-    ) -> Result<Self, AuthError> {
-        let token = CapabilityToken::decode_unverified(token_wire)?;
-        let key = ours.open(token.claims.token_id.as_bytes(), sealed)?;
-        Ok(Self(key.try_into().map_err(|_| CryptoError::InvalidSecretKey)?))
-    }
-
-    pub fn prove(
-        &self,
-        http_method: &str,
-        uri_path: &str,
-        token_wire: &str,
-        timestamp_ns: i64,
-    ) -> Result<String, AuthError> {
-        let mut nonce = [0u8; 16];
-        fill_random(&mut nonce)?;
-        let digest = hash_domain(HashDomain::Token, token_wire.as_bytes());
-        let method = http_method.to_ascii_uppercase();
-        let transcript = dpop_transcript(&method, uri_path, timestamp_ns, &nonce, &digest);
-        let raw = [
-            timestamp_ns.to_le_bytes().as_slice(),
-            &nonce,
-            &keyed_mac_chunks(&self.0, &[&transcript]),
-        ]
-        .concat();
-        Ok(format!("{QUICK_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw)))
-    }
-}
-
-struct QuickProof {
-    timestamp_ns: i64,
-    nonce: [u8; 16],
-    mac: [u8; 32],
-}
-
-impl QuickProof {
-    fn read(text: &str) -> Option<Self> {
-        let raw: [u8; QUICK_BYTES] = URL_SAFE_NO_PAD.decode(text).ok()?.try_into().ok()?;
-        let (timestamp, rest) = raw.split_first_chunk::<8>()?;
-        let (nonce, mac) = rest.split_first_chunk::<16>()?;
-        Some(Self {
-            timestamp_ns: i64::from_le_bytes(*timestamp),
-            nonce: *nonce,
-            mac: mac.try_into().ok()?,
-        })
-    }
+pub(crate) fn answer(
+    request: &ProofKeyRequest,
+    token: &CapabilityToken,
+    keys: &KeyRing,
+) -> Result<SealedEnvelope, AuthError> {
+    let claims = &token.claims;
+    let key_id = claims
+        .bound_key_id
+        .filter(|key_id| constant_time_eq(key_id, &request.public_key.key_id))
+        .ok_or_else(|| AuthError::Refused("this token isn't bound to that key".to_string()))?;
+    request
+        .check(&claims.token_id)
+        .map_err(|_| AuthError::ImpersonationBlocked(claims.actor.clone()))?;
+    Ok(proof_key(token, &key_id, keys)?.seal(&claims.token_id, &request.seal_to)?)
 }
 
 type DpopNonceKey = ([u8; 16], [u8; 16]);
@@ -259,8 +114,8 @@ impl DpopVerifier {
             let proof = QuickProof::read(quick).ok_or_else(|| refused("malformed x-oak-dpop proof"))?;
             self.check_time(proof.timestamp_ns, now_ns)?;
             let transcript = transcript(proof.timestamp_ns, &proof.nonce);
-            let key = ProofKey::of(token, key_id, keys)?;
-            if !constant_time_eq(&keyed_mac_chunks(&key.0, &[&transcript]), &proof.mac) {
+            let key = proof_key(token, key_id, keys)?;
+            if !constant_time_eq(&key.mac(&transcript), &proof.mac) {
                 return Err(refused("dpop proof does not match this request and token"));
             }
             (proof.timestamp_ns, proof.nonce)
@@ -305,27 +160,6 @@ impl DpopVerifier {
         }
         Ok(())
     }
-}
-
-fn dpop_transcript(
-    method: &str,
-    uri_path: &str,
-    timestamp_ns: i64,
-    nonce: &[u8; 16],
-    tok_digest: &ObjectId,
-) -> Vec<u8> {
-    let ts_bytes = timestamp_ns.to_le_bytes();
-    let digest = hash_chunks(
-        HashDomain::Token,
-        &[
-            method.as_bytes(),
-            uri_path.as_bytes(),
-            &ts_bytes,
-            nonce.as_slice(),
-            tok_digest.as_bytes().as_slice(),
-        ],
-    );
-    digest.as_bytes().to_vec()
 }
 
 #[cfg(test)]

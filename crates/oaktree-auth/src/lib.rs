@@ -45,7 +45,7 @@ pub use permit::{
     RepoRef, Scope, TokenScope,
 };
 pub use rate_limit::{GcraConfig, GcraRateLimiter, RateDecision};
-pub use secret_scan::{FoundSecret, find_secrets};
+pub use secret_scan::{FoundSecret, SecretSearch};
 pub use standing::StandingOrder;
 pub use token::{
     AgentPassport, CapabilityToken, JobIdentity, Narrowing, Subject, TOKEN_PREFIX, TokenClaims, random_id,

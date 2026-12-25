@@ -501,7 +501,135 @@ fn changing_a_sealed_audit_entry_is_detected() -> TestResult {
 }
 
 #[test]
+fn two_limits_together_allow_exactly_what_both_allow() -> TestResult {
+    let names = ["a", "a/b", "a/b/c", "ab", "d"];
+    let places = names.map(RepoPath::new).into_iter().collect::<Result<Vec<_>, _>>()?;
+    let mut probes = places.clone();
+    for name in ["a/x", "a/b/x", "a/b/c/x", "ab/x", "d/x", "e"] {
+        probes.push(RepoPath::new(name)?);
+    }
+    let allows = |limit: &Narrowing, path: &RepoPath| {
+        limit.write_paths.is_empty() || limit.write_paths.iter().any(|held| path.matches_prefix(held))
+    };
+    let limit = |chosen: usize, permissions: Permissions| Narrowing {
+        permissions,
+        write_paths: (0..places.len())
+            .filter(|n| chosen & (1 << n) != 0)
+            .map(|n| places[n].clone())
+            .collect(),
+        ..Narrowing::default()
+    };
+    let (read, land) = (Permissions::READ_REPO, Permissions::LAND);
+    let mut refused = 0;
+    for left in 0..1usize << places.len() {
+        for right in 0..1usize << places.len() {
+            let (held, wanted) = (limit(left, read.union(land)), limit(right, land));
+            let both = |path: &&RepoPath| allows(&held, path) && allows(&wanted, path);
+            match held.overlap(&wanted) {
+                Ok(shared) => {
+                    assert_eq!(shared.permissions, land);
+                    for path in &probes {
+                        assert_eq!(allows(&shared, path), both(&path), "{held:?} {wanted:?} {path}");
+                    }
+                }
+                Err(_) => {
+                    refused += 1;
+                    assert_eq!(probes.iter().find(both), None, "{held:?} {wanted:?}");
+                }
+            }
+            if let Ok(narrower) = held.narrow(wanted.clone()) {
+                for path in probes.iter().filter(|path| allows(&narrower, path)) {
+                    assert!(both(&path), "{held:?} {wanted:?} {path}");
+                }
+            } else {
+                assert!(wanted.write_paths.iter().any(|path| !allows(&held, path)));
+            }
+        }
+    }
+    assert!(refused > 0);
+    assert!(limit(0, land).narrow(limit(0, read)).is_err());
+
+    let within = |org: Option<&str>, repo: Option<&str>| Narrowing {
+        org_id: org.map(str::to_string),
+        repo_id: repo.map(str::to_string),
+        permissions: read,
+        ..Narrowing::default()
+    };
+    let choices = [None, Some("one"), Some("two")];
+    let join = |held: Option<&'static str>, wanted: Option<&'static str>| match (held, wanted) {
+        (Some(held), Some(wanted)) if held != wanted => None,
+        _ => Some(held.or(wanted)),
+    };
+    for held in choices {
+        for wanted in choices {
+            let shared = join(held, wanted);
+            let by_org = within(held, None);
+            let by_repo = within(None, held);
+            for made in [by_org.narrow(within(wanted, None)), by_org.overlap(&within(wanted, None))] {
+                assert_eq!(made.ok(), shared.map(|org| within(org, None)));
+            }
+            for made in [by_repo.narrow(within(None, wanted)), by_repo.overlap(&within(None, wanted))] {
+                assert_eq!(made.ok(), shared.map(|repo| within(None, repo)));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_device_login_nobody_approves_is_forgotten() -> TestResult {
+    let fx = Fixture::new()?;
+    let start = |now| {
+        fx.with(|tx| {
+            let key = HybridKeypair::generate()?.public_key();
+            start_device_login(tx, key, "ci".to_string(), Permissions::READ_REPO, now)
+        })
+    };
+    let old = start(NOW)?;
+    let later = old.expires_at_ns + 1;
+    let fresh = start(later)?;
+    assert!(fx.with(|tx| find_device_login(tx, &old.user_code, later).map(|_| ())).is_err());
+    sweep_expired(&fx.catalog, later)?;
+    assert!(fx.with(|tx| finish_device_login(tx, &old.device_code, later)).is_err());
+    assert!(fx.with(|tx| find_device_login(tx, &old.user_code, NOW).map(|_| ())).is_err());
+    fx.with(|tx| find_device_login(tx, &fresh.user_code, later).map(|_| ()))?;
+    assert_eq!(fx.with(|tx| finish_device_login(tx, &fresh.device_code, later))?, None);
+    Ok(())
+}
+
+#[test]
+fn a_crowd_cannot_make_the_server_forget_who_it_shut_out() {
+    let config = GcraConfig {
+        requests_per_second: 1,
+        burst_capacity: 1,
+        max_auth_strikes: 3,
+        ..GcraConfig::default()
+    };
+    let limiter = GcraRateLimiter::with_max_cells(config, 2_048);
+    let neighbours: Vec<String> = (0..=255u32)
+        .flat_map(|n| [format!("10.0.{n}.5"), format!("[2001:db8:{n:x}::1]:443")])
+        .collect();
+    for who in &neighbours {
+        assert_eq!(limiter.check(who, NOW), RateDecision::Allowed, "{who}");
+    }
+    for who in &neighbours {
+        assert!(matches!(limiter.check(who, NOW), RateDecision::Limited { .. }), "{who} was forgotten");
+    }
+    for _ in 0..3 {
+        limiter.record_auth_strike("203.0.113.9", NOW);
+    }
+    for n in 0..50_000u32 {
+        limiter.check(&std::net::Ipv4Addr::from(0x0b00_0000 + n).to_string(), NOW);
+    }
+    assert!(limiter.is_quarantined("203.0.113.9", NOW));
+    assert!(limiter.is_quarantined("[::ffff:203.0.113.9]:80", NOW));
+    let later = NOW + config.quarantine_duration_ns + 1;
+    assert!(!limiter.is_quarantined("203.0.113.9", later));
+}
+
+#[test]
 fn repeated_bad_tokens_lock_an_address_out_only_for_a_while() -> TestResult {
+
     let fx = Fixture::new()?;
     let bad = |now| {
         fx.engine.authenticate(
@@ -525,11 +653,43 @@ fn repeated_bad_tokens_lock_an_address_out_only_for_a_while() -> TestResult {
     Ok(())
 }
 
+fn find_secrets<'a>(auth: &AuthEngine, parts: impl IntoIterator<Item = &'a [u8]>) -> Vec<FoundSecret> {
+    let mut search = SecretSearch::new(auth);
+    parts.into_iter().for_each(|part| search.look(part));
+    search.finish()
+}
+
+#[test]
+fn a_secret_is_found_wherever_it_is_in_a_very_large_file() -> TestResult {
+    let fixture = Fixture::new()?;
+    let secret = format!("AKIA{}", "Q7".repeat(8));
+    let line = format!("{}\n", "x".repeat(99));
+    let mut file = line.repeat(100_000).into_bytes();
+    let window = 4 << 20;
+    let mut wanted = Vec::new();
+    for at in [0, 50_000, window - (64 << 10) - 100, window - 100, window, window + 200, 9_999_900] {
+        let start = at / 100 * 100;
+        file[start + 7] = b' ';
+        file[start + 8..start + 28].copy_from_slice(secret.as_bytes());
+        file[start + 28] = b' ';
+        wanted.push(start / 100 + 1);
+    }
+    for size in [1 << 10, 100_003, 5 << 20, file.len()] {
+        let found = find_secrets(&fixture.engine, file.chunks(size));
+        assert_eq!(found.iter().map(|one| one.line).collect::<Vec<_>>(), wanted, "in parts of {size}");
+    }
+    let glued: Vec<u8> = [vec![b'x'; window], secret.into_bytes()].concat();
+    for size in [window, window - (64 << 10), 77_777] {
+        assert_eq!(find_secrets(&fixture.engine, glued.chunks(size)), [], "in parts of {size}");
+    }
+    Ok(())
+}
+
 #[test]
 fn real_secrets_are_found_and_mentions_of_them_are_not() -> TestResult {
     let fixture = Fixture::new()?;
     let find = |text: &str| -> Vec<(usize, &'static str)> {
-        find_secrets(&fixture.engine, text.as_bytes()).iter().map(|one| (one.line, one.kind)).collect()
+        find_secrets(&fixture.engine, [text.as_bytes()]).iter().map(|one| (one.line, one.kind)).collect()
     };
     let (long, line) = ("aB3".repeat(20), "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(2));
     let title = |word: &str| format!("-----{word} RSA PRIVATE KEY-----");
@@ -562,10 +722,10 @@ fn real_secrets_are_found_and_mentions_of_them_are_not() -> TestResult {
         assert_eq!(find(&text), [], "{text}");
     }
     let token = fixture.sign_in("alice")?.token;
-    let found = find_secrets(&fixture.engine, format!("a\nexport T={token}.\n").as_bytes());
+    let found = find_secrets(&fixture.engine, [format!("a\nexport T={token}.\n").as_bytes()]);
     let id = fixture.engine.verify_token(&token, NOW + 1)?.claims.token_id.clone();
     assert_eq!((found.len(), found[0].line, found[0].live_token_id.clone()), (1, 2, Some(id)));
-    let elsewhere = find_secrets(&Fixture::new()?.engine, token.as_bytes());
+    let elsewhere = find_secrets(&Fixture::new()?.engine, [token.as_bytes()]);
     assert_eq!((elsewhere.len(), elsewhere[0].live_token_id.clone()), (1, None));
     Ok(())
 }

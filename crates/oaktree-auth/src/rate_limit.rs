@@ -145,9 +145,9 @@ impl GcraRateLimiter {
     }
 
     fn shard_for(&self, key: &[u8; 16]) -> &Mutex<RateShard> {
-        let idx = (usize::from(key[4]) ^ (usize::from(key[5]) << 3) ^ usize::from(key[7]))
-            & (NUM_SHARDS - 1);
-        &self.shards[idx]
+        let mixed =
+            key.iter().fold(0usize, |sum, byte| sum.wrapping_mul(31).wrapping_add((*byte).into()));
+        &self.shards[mixed % NUM_SHARDS]
     }
 
     fn ensure_cell<'a>(

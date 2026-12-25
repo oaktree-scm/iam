@@ -8,6 +8,8 @@ const SHORTEST_KEY_LINE: usize = 32;
 const KEY_START: &[u8] = b"-----BEGIN ";
 const KEY_TITLE: &[u8] = b"PRIVATE KEY-----";
 const LOOK_AHEAD: usize = 4096;
+const REACH: usize = 64 << 10;
+const LOOKED_AT_ONCE: usize = 4 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundSecret {
@@ -105,32 +107,67 @@ fn own_token(auth: &AuthEngine, rest: &[u8]) -> Option<Option<String>> {
     Some(token.verify_signature(auth.keys()).is_ok().then_some(token.claims.token_id))
 }
 
-pub fn find_secrets(auth: &AuthEngine, bytes: &[u8]) -> Vec<FoundSecret> {
-    let mut found = Vec::new();
-    for at in memmem::find_iter(bytes, TOKEN_PREFIX) {
-        if let Some(live) = own_token(auth, &bytes[at..]) {
-            found.push((at, "an Oak token", live));
+pub struct SecretSearch<'a> {
+    auth: &'a AuthEngine,
+    held: Vec<u8>,
+    seen_before: usize,
+    lines_before: usize,
+    found: Vec<FoundSecret>,
+}
+
+impl<'a> SecretSearch<'a> {
+    pub fn new(auth: &'a AuthEngine) -> Self {
+        Self {
+            auth,
+            held: Vec::new(),
+            seen_before: 0,
+            lines_before: 0,
+            found: Vec::new(),
         }
     }
-    for at in memmem::find_iter(bytes, KEY_START) {
-        if holds_a_key(&bytes[at..]) {
-            found.push((at, "a private key", None));
+
+    pub fn look(&mut self, part: &[u8]) {
+        self.held.extend_from_slice(part);
+        if self.held.len() >= LOOKED_AT_ONCE {
+            self.settle(self.held.len() - REACH);
+            let used = self.held.len() - REACH - 1;
+            self.lines_before += memchr::memchr_iter(b'\n', &self.held[..used]).count();
+            self.held.drain(..used);
+            self.seen_before = 1;
         }
     }
-    for shape in &SHAPES {
-        for at in memmem::find_iter(bytes, shape.start) {
-            if starts_a_word(bytes, at) && has_shape(&bytes[at..], shape) {
-                found.push((at, shape.kind, None));
+
+    pub fn finish(mut self) -> Vec<FoundSecret> {
+        self.settle(self.held.len());
+        self.found
+    }
+
+    fn settle(&mut self, end: usize) {
+        let bytes = &self.held;
+        let mut found = Vec::new();
+        for at in memmem::find_iter(bytes, TOKEN_PREFIX) {
+            if let Some(live) = own_token(self.auth, &bytes[at..]) {
+                found.push((at, "an Oak token", live));
             }
         }
-    }
-    found.sort_by_key(|(at, ..)| *at);
-    found
-        .into_iter()
-        .map(|(at, kind, live_token_id)| FoundSecret {
-            line: 1 + memchr::memchr_iter(b'\n', &bytes[..at]).count(),
+        for at in memmem::find_iter(bytes, KEY_START) {
+            if holds_a_key(&bytes[at..]) {
+                found.push((at, "a private key", None));
+            }
+        }
+        for shape in &SHAPES {
+            for at in memmem::find_iter(bytes, shape.start) {
+                if starts_a_word(bytes, at) && has_shape(&bytes[at..], shape) {
+                    found.push((at, shape.kind, None));
+                }
+            }
+        }
+        found.retain(|(at, ..)| (self.seen_before..end).contains(at));
+        found.sort_by_key(|(at, ..)| *at);
+        self.found.extend(found.into_iter().map(|(at, kind, live_token_id)| FoundSecret {
+            line: 1 + self.lines_before + memchr::memchr_iter(b'\n', &bytes[..at]).count(),
             kind,
             live_token_id,
-        })
-        .collect()
+        }));
+    }
 }

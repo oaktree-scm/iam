@@ -3,13 +3,21 @@ use std::sync::Mutex;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oaktree_crypto::{
-    HashDomain, HybridKeypair, HybridPublicKey, HybridSignature, ObjectId, constant_time_eq,
-    fill_random, hash_chunks, hash_domain,
+    CryptoError, HashDomain, HybridKemKeypair, HybridKemPublicKey, HybridKeypair, HybridPublicKey,
+    HybridSignature, KeyRing, KeySet, ObjectId, SealedEnvelope, constant_time_eq, fill_random,
+    hash_chunks, hash_domain, keyed_mac_chunks,
 };
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use zeroize::ZeroizeOnDrop;
 use crate::AuthError;
+use crate::engine::Presented;
+use crate::token::{CapabilityToken, TokenClaims};
 
 pub const DPOP_SIGN_DOMAIN: &[u8] = b"oaktree.auth.dpop.v1";
+const PROOF_KEY_DOMAIN: &[u8] = b"oaktree.auth.proof_key.v1";
+const QUICK_PREFIX: &str = "k1.";
+const QUICK_BYTES: usize = 56;
 const DPOP_SHARDS: usize = 64;
 const FIRST_SWEEP: usize = 512;
 const DEFAULT_MAX_SKEW_NS: i64 = 60_000_000_000;
@@ -72,6 +80,112 @@ impl DpopProof {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct ProofKey(#[serde(with = "oaktree_crypto::encoding")] [u8; 32]);
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ProofKeyRequest {
+    pub public_key: HybridPublicKey,
+    pub seal_to: HybridKemPublicKey,
+    pub signature: HybridSignature,
+}
+
+fn asking(token_id: &str, seal_to: &HybridKemPublicKey) -> Vec<u8> {
+    let parts = [token_id.as_bytes(), &seal_to.x25519_pub, &seal_to.ml_kem_768_ek];
+    hash_chunks(HashDomain::Token, &parts).as_bytes().to_vec()
+}
+
+impl ProofKeyRequest {
+    pub fn sign(
+        signer: &HybridKeypair,
+        token_wire: &str,
+        seal_to: &HybridKemPublicKey,
+    ) -> Result<Self, AuthError> {
+        let token = CapabilityToken::decode_unverified(token_wire)?;
+        let message = asking(&token.claims.token_id, seal_to);
+        Ok(Self {
+            public_key: signer.public_key(),
+            seal_to: seal_to.clone(),
+            signature: signer.sign(PROOF_KEY_DOMAIN, &message),
+        })
+    }
+
+    pub(crate) fn answer(
+        &self,
+        claims: &TokenClaims,
+        keys: &KeySet,
+    ) -> Result<SealedEnvelope, AuthError> {
+        let key_id = claims
+            .bound_key_id
+            .filter(|key_id| constant_time_eq(key_id, &self.public_key.key_id))
+            .ok_or_else(|| AuthError::Refused("this token isn't bound to that key".to_string()))?;
+        self.public_key
+            .verify(PROOF_KEY_DOMAIN, &asking(&claims.token_id, &self.seal_to), &self.signature)
+            .map_err(|_| AuthError::ImpersonationBlocked(claims.actor.clone()))?;
+        let key = ProofKey::derive(keys, &key_id, &claims.token_id);
+        Ok(self.seal_to.seal(claims.token_id.as_bytes(), &key.0)?)
+    }
+}
+
+impl ProofKey {
+    fn derive(keys: &KeySet, key_id: &[u8; 16], token_id: &str) -> Self {
+        let seed = keys.signer.export_seed_bytes();
+        let master = hash_chunks(HashDomain::Token, &[PROOF_KEY_DOMAIN, &seed]);
+        Self(keyed_mac_chunks(master.as_bytes(), &[key_id, token_id.as_bytes()]))
+    }
+
+    pub fn open(
+        token_wire: &str,
+        ours: &HybridKemKeypair,
+        sealed: &SealedEnvelope,
+    ) -> Result<Self, AuthError> {
+        let token = CapabilityToken::decode_unverified(token_wire)?;
+        let key = ours.open(token.claims.token_id.as_bytes(), sealed)?;
+        Ok(Self(key.try_into().map_err(|_| CryptoError::InvalidSecretKey)?))
+    }
+
+    pub fn prove(
+        &self,
+        http_method: &str,
+        uri_path: &str,
+        token_wire: &str,
+        timestamp_ns: i64,
+    ) -> Result<String, AuthError> {
+        let mut nonce = [0u8; 16];
+        fill_random(&mut nonce)?;
+        let digest = hash_domain(HashDomain::Token, token_wire.as_bytes());
+        let method = http_method.to_ascii_uppercase();
+        let transcript = dpop_transcript(&method, uri_path, timestamp_ns, &nonce, &digest);
+        let raw = [
+            timestamp_ns.to_le_bytes().as_slice(),
+            &nonce,
+            &keyed_mac_chunks(&self.0, &[&transcript]),
+        ]
+        .concat();
+        Ok(format!("{QUICK_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw)))
+    }
+}
+
+struct QuickProof {
+    timestamp_ns: i64,
+    nonce: [u8; 16],
+    mac: [u8; 32],
+}
+
+impl QuickProof {
+    fn read(text: &str) -> Option<Self> {
+        let raw: [u8; QUICK_BYTES] = URL_SAFE_NO_PAD.decode(text).ok()?.try_into().ok()?;
+        let (timestamp, rest) = raw.split_first_chunk::<8>()?;
+        let (nonce, mac) = rest.split_first_chunk::<16>()?;
+        Some(Self {
+            timestamp_ns: i64::from_le_bytes(*timestamp),
+            nonce: *nonce,
+            mac: mac.try_into().ok()?,
+        })
+    }
+}
+
 type DpopNonceKey = ([u8; 16], [u8; 16]);
 
 #[derive(Default)]
@@ -119,64 +233,75 @@ impl DpopVerifier {
 
     pub fn verify_proof(
         &self,
-        expected_key_id: &[u8; 16],
-        expected_method: &str,
-        expected_uri_path: &str,
+        keys: &KeyRing,
+        claims: &TokenClaims,
+        presented: &Presented<'_>,
         token_wire: &str,
-        header_val: Option<&str>,
         now_ns: i64,
     ) -> Result<(), AuthError> {
-        let Some(hdr) = header_val else {
-            return Err(AuthError::DpopInvalid(
-                "missing x-oak-dpop header for sender-constrained token".to_string(),
-            ));
+        let Some(key_id) = &claims.bound_key_id else {
+            return Ok(());
         };
-        let proof = DpopProof::decode_header(hdr)
-            .map_err(|_| AuthError::DpopInvalid("malformed x-oak-dpop proof".to_string()))?;
+        let refused = |reason: &str| AuthError::DpopInvalid(reason.to_string());
+        let header = presented
+            .proof
+            .ok_or_else(|| refused("missing x-oak-dpop header for sender-constrained token"))?
+            .trim();
+        let method = presented.method.to_ascii_uppercase();
+        let digest = hash_domain(HashDomain::Token, token_wire.as_bytes());
+        let transcript = |timestamp_ns, nonce: &_| {
+            dpop_transcript(&method, presented.path, timestamp_ns, nonce, &digest)
+        };
+        let (made_ns, nonce) = if let Some(quick) = header.strip_prefix(QUICK_PREFIX) {
+            let proof = QuickProof::read(quick).ok_or_else(|| refused("malformed x-oak-dpop proof"))?;
+            self.check_time(proof.timestamp_ns, now_ns)?;
+            let transcript = transcript(proof.timestamp_ns, &proof.nonce);
+            let is_right = keys.trusted().any(|set| {
+                let key = ProofKey::derive(&set, key_id, &claims.token_id);
+                constant_time_eq(&keyed_mac_chunks(&key.0, &[&transcript]), &proof.mac)
+            });
+            if !is_right {
+                return Err(refused("dpop proof does not match this request and token"));
+            }
+            (proof.timestamp_ns, proof.nonce)
+        } else {
+            let proof = DpopProof::decode_header(header)
+                .map_err(|_| refused("malformed x-oak-dpop proof"))?;
+            if !constant_time_eq(&proof.public_key.key_id, key_id) {
+                return Err(refused("dpop public key does not match token cnf key_id"));
+            }
+            if !proof.http_method.eq_ignore_ascii_case(&method) {
+                return Err(refused("dpop http method mismatch"));
+            }
+            if proof.uri_path != presented.path {
+                return Err(refused("dpop uri path mismatch"));
+            }
+            if !proof.token_wire_digest.ct_eq(&digest) {
+                return Err(refused("dpop bound token digest mismatch"));
+            }
+            self.check_time(proof.timestamp_ns, now_ns)?;
+            let transcript = transcript(proof.timestamp_ns, &proof.nonce);
+            proof
+                .public_key
+                .verify(DPOP_SIGN_DOMAIN, &transcript, &proof.signature)
+                .map_err(|_| refused("dpop hybrid post-quantum signature invalid"))?;
+            (proof.timestamp_ns, proof.nonce)
+        };
 
-        if !constant_time_eq(&proof.public_key.key_id, expected_key_id) {
-            return Err(AuthError::DpopInvalid(
-                "dpop public key does not match token cnf key_id".to_string(),
-            ));
+        let shard_idx = usize::from(nonce[0]) & (DPOP_SHARDS - 1);
+        let cutoff = now_ns.saturating_sub(self.max_skew_ns.saturating_mul(2));
+        let mut seen = self.replay_shards[shard_idx].lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.is_new((*key_id, nonce), made_ns, cutoff) {
+            return Err(refused("dpop replay detected"));
         }
-        if !proof.http_method.eq_ignore_ascii_case(expected_method) {
-            return Err(AuthError::DpopInvalid("dpop http method mismatch".to_string()));
-        }
-        if proof.uri_path != expected_uri_path {
-            return Err(AuthError::DpopInvalid("dpop uri path mismatch".to_string()));
-        }
+        Ok(())
+    }
 
-        let skew = now_ns.saturating_sub(proof.timestamp_ns).abs();
-        if skew > self.max_skew_ns {
+    fn check_time(&self, made_ns: i64, now_ns: i64) -> Result<(), AuthError> {
+        if now_ns.saturating_sub(made_ns).saturating_abs() > self.max_skew_ns {
             return Err(AuthError::DpopInvalid(
                 "dpop timestamp outside clock skew window".to_string(),
             ));
-        }
-
-        let expected_tok_digest = hash_domain(HashDomain::Token, token_wire.as_bytes());
-        if !proof.token_wire_digest.ct_eq(&expected_tok_digest) {
-            return Err(AuthError::DpopInvalid("dpop bound token digest mismatch".to_string()));
-        }
-
-        let transcript = dpop_transcript(
-            &proof.http_method.to_ascii_uppercase(),
-            &proof.uri_path,
-            proof.timestamp_ns,
-            &proof.nonce,
-            &proof.token_wire_digest,
-        );
-        proof
-            .public_key
-            .verify(DPOP_SIGN_DOMAIN, &transcript, &proof.signature)
-            .map_err(|_| {
-                AuthError::DpopInvalid("dpop hybrid post-quantum signature invalid".to_string())
-            })?;
-
-        let shard_idx = usize::from(proof.nonce[0]) & (DPOP_SHARDS - 1);
-        let cutoff = now_ns.saturating_sub(self.max_skew_ns.saturating_mul(2));
-        let mut seen = self.replay_shards[shard_idx].lock().unwrap_or_else(|e| e.into_inner());
-        if !seen.is_new((proof.public_key.key_id, proof.nonce), proof.timestamp_ns, cutoff) {
-            return Err(AuthError::DpopInvalid("dpop replay detected".to_string()));
         }
         Ok(())
     }

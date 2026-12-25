@@ -1,6 +1,6 @@
 use oaktree_auth::*;
 use oaktree_core::{Changeset, ContributorRole, RepoPath};
-use oaktree_crypto::{HybridKeypair, JwkSet, JwtSigner, KeyRing, KeySet};
+use oaktree_crypto::{HybridKemKeypair, HybridKeypair, JwkSet, JwtSigner, KeyRing, KeySet};
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -727,5 +727,142 @@ fn real_secrets_are_found_and_mentions_of_them_are_not() -> TestResult {
     assert_eq!((found.len(), found[0].line, found[0].live_token_id.clone()), (1, 2, Some(id)));
     let elsewhere = find_secrets(&Fixture::new()?.engine, [token.as_bytes()]);
     assert_eq!((elsewhere.len(), elsewhere[0].live_token_id.clone()), (1, None));
+    Ok(())
+}
+
+fn quick_key(
+    fx: &Fixture,
+    token: &IssuedToken,
+    signer: &HybridKeypair,
+) -> Result<ProofKey, AuthError> {
+    let ours = HybridKemKeypair::generate()?;
+    let request = ProofKeyRequest::sign(signer, &token.token, ours.public_key())?;
+    let sealed = fx.engine.proof_key(&fx.caller(token)?.token, &request)?;
+    ProofKey::open(&token.token, &ours, &sealed)
+}
+
+fn present(
+    fx: &Fixture,
+    token: &IssuedToken,
+    peer: &str,
+    line: (&str, &str),
+    proof: Option<&str>,
+    now_ns: i64,
+) -> Result<Caller, AuthError> {
+    let presented = Presented {
+        peer,
+        bearer: Some(&token.token),
+        proof,
+        method: line.0,
+        path: line.1,
+    };
+    fx.engine.authenticate(&presented, now_ns)
+}
+
+#[test]
+fn a_quick_proof_counts_once_and_only_for_its_own_request() -> TestResult {
+    const SECOND: i64 = 1_000_000_000;
+    let fx = Fixture::new()?;
+    let (token, other) = (fx.sign_in("alice")?, fx.sign_in("alice")?);
+    let key = quick_key(&fx, &token, &fx.alice)?;
+    let line = ("GET", "/v1/account?a=1");
+    let proof = key.prove(line.0, line.1, &token.token, NOW)?;
+    assert!(proof.len() < 100);
+    present(&fx, &token, "own", line, Some(&proof), NOW)?;
+
+    let fresh = || key.prove(line.0, line.1, &token.token, NOW);
+    let mut wrong = vec![
+        ("replayed", token.clone(), line, Some(proof), NOW),
+        ("no proof", token.clone(), line, None, NOW),
+        ("another method", token.clone(), ("POST", line.1), Some(fresh()?), NOW),
+        ("another path", token.clone(), ("GET", "/v1/account?a=2"), Some(fresh()?), NOW),
+        ("another token", other.clone(), line, Some(fresh()?), NOW),
+        ("made for another token", other.clone(), line, Some(key.prove(line.0, line.1, &other.token, NOW)?), NOW),
+        ("too old", token.clone(), line, Some(fresh()?), NOW + 61 * SECOND),
+        ("from the future", token.clone(), line, Some(fresh()?), NOW - 61 * SECOND),
+        ("cut short", token.clone(), line, Some(fresh()?[..60].to_string()), NOW),
+        ("empty", token.clone(), line, Some("k1.".to_string()), NOW),
+        ("the first moment there is", token.clone(), line, Some(key.prove(line.0, line.1, &token.token, i64::MIN)?), NOW),
+    ];
+    for at in [5, 20, 40, 70] {
+        let mut text = fresh()?.into_bytes();
+        text[at] = if text[at] == b'A' { b'B' } else { b'A' };
+        wrong.push(("one letter changed", token.clone(), line, Some(String::from_utf8(text)?), NOW));
+    }
+    for (number, (what, token, line, proof, now)) in wrong.into_iter().enumerate() {
+        let tried = present(&fx, &token, &format!("peer{number}"), line, proof.as_deref(), now);
+        assert!(matches!(tried, Err(AuthError::DpopInvalid(_))), "{what}: {:?}", tried.err());
+    }
+
+    let signed = DpopProof::create(&fx.alice, line.0, line.1, &token.token, NOW)?.encode_header()?;
+    present(&fx, &token, "own", line, Some(&signed), NOW)?;
+    assert!(present(&fx, &token, "again", line, Some(&signed), NOW).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_the_holder_of_the_key_gets_a_quick_proof_key() -> TestResult {
+    let fx = Fixture::new()?;
+    let token = fx.sign_in("alice")?;
+    let thief = HybridKeypair::generate()?;
+    assert!(quick_key(&fx, &token, &thief).is_err());
+
+    let caller = fx.caller(&token)?;
+    let (ours, theirs) = (HybridKemKeypair::generate()?, HybridKemKeypair::generate()?);
+    let asked = ProofKeyRequest::sign(&fx.alice, &token.token, ours.public_key())?;
+    let swapped = ProofKeyRequest {
+        seal_to: theirs.public_key().clone(),
+        ..asked.clone()
+    };
+    assert!(fx.engine.proof_key(&caller.token, &swapped).is_err());
+    let borrowed = ProofKeyRequest {
+        public_key: thief.public_key(),
+        ..asked.clone()
+    };
+    assert!(fx.engine.proof_key(&caller.token, &borrowed).is_err());
+    let second = fx.caller(&fx.sign_in("alice")?)?;
+    assert!(fx.engine.proof_key(&second.token, &asked).is_err());
+
+    let sealed = fx.engine.proof_key(&caller.token, &asked)?;
+    assert!(ProofKey::open(&token.token, &theirs, &sealed).is_err());
+    let key = ProofKey::open(&token.token, &ours, &sealed)?;
+    assert!(key == quick_key(&fx, &token, &fx.alice)?);
+    let loose = fx.with(|tx| {
+        let wanted = Delegation {
+            binding: Binding::Loose,
+            ..delegation(None, Permissions::everyday())
+        };
+        fx.engine.delegate(tx, &caller.token, wanted, NOW)
+    })?;
+    assert!(quick_key(&fx, &loose, &fx.alice).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_quick_proof_key_ends_with_its_token_and_with_the_servers_keys() -> TestResult {
+    let fx = Fixture::new()?;
+    let line = ("GET", "/v1/account");
+    let token = fx.sign_in("alice")?;
+    let key = quick_key(&fx, &token, &fx.alice)?;
+    let works = |token: &IssuedToken, key: &ProofKey| -> Result<bool, AuthError> {
+        let proof = key.prove(line.0, line.1, &token.token, NOW)?;
+        Ok(present(&fx, token, &random_id()?, line, Some(&proof), NOW).is_ok())
+    };
+    assert!(works(&token, &key)?);
+
+    let old = fx.engine.keys().current();
+    let new = Arc::new(KeySet::generate(2, NOW)?);
+    fx.engine.keys().replace(vec![Arc::clone(&new), old])?;
+    assert!(works(&token, &key)?);
+    let later = quick_key(&fx, &token, &fx.alice)?;
+    assert!(works(&token, &later)?);
+
+    let second = fx.sign_in("alice")?;
+    let second_key = quick_key(&fx, &second, &fx.alice)?;
+    fx.engine.keys().replace(vec![new])?;
+    assert!(!works(&token, &key)?);
+    assert!(works(&second, &second_key)?);
+    fx.with(|tx| fx.engine.revoke_token(tx, &second.token_id, NOW))?;
+    assert!(!works(&second, &second_key)?);
     Ok(())
 }

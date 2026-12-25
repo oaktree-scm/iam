@@ -28,7 +28,7 @@ pub use audit::{
     seal_audit_logs, verify_audit_log, write_audit,
 };
 pub use clock::{Ttl, unix_seconds};
-pub use dpop::DpopProof;
+pub use dpop::{DpopProof, ProofKey, ProofKeyRequest};
 pub use engine::{
     AgentSpec, AuthEngine, Binding, Caller, Delegation, IssuedToken, NewToken, Presented,
     TOKEN_RECORDS, TokenRecord, account_key_name,

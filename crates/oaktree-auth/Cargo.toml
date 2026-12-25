@@ -18,6 +18,7 @@ oaktree-storage = { path = "../oaktree-storage" }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+zeroize = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

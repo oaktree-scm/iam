@@ -2,7 +2,7 @@ use crate::AuthError;
 use crate::accounts::{Account, AccountKey, active_account, load_account};
 use crate::audit::DenialLog;
 use crate::clock::Ttl;
-use crate::dpop::DpopVerifier;
+use crate::dpop::{DpopVerifier, ProofKeyRequest};
 use crate::permissions::{Action, Permissions};
 use crate::permit::{Directory, Grant, Permit, Scope};
 use crate::rate_limit::{GcraConfig, GcraRateLimiter, RateDecision};
@@ -10,7 +10,7 @@ use crate::token::{
     AgentPassport, CapabilityToken, Narrowing, Subject, TokenClaims, random_id,
 };
 use oaktree_core::{Changeset, ContributorRole, validate_identifier};
-use oaktree_crypto::{HybridPublicKey, KeyRing};
+use oaktree_crypto::{HybridPublicKey, KeyRing, SealedEnvelope};
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -246,16 +246,7 @@ impl AuthEngine {
     ) -> Result<Caller, AuthError> {
         let wire = presented.bearer.ok_or(AuthError::MissingToken)?;
         let token = self.verify_token(wire, now_ns)?;
-        if let Some(key_id) = &token.claims.bound_key_id {
-            self.proofs.verify_proof(
-                key_id,
-                presented.method,
-                presented.path,
-                wire,
-                presented.proof,
-                now_ns,
-            )?;
-        }
+        self.proofs.verify_proof(&self.keys, &token.claims, presented, wire, now_ns)?;
         Ok(Caller {
             token,
             peer: presented.peer.to_string(),
@@ -448,6 +439,14 @@ impl AuthEngine {
 
     pub fn open_issued(&self, issued: &IssuedToken) -> Result<CapabilityToken, AuthError> {
         CapabilityToken::decode_unverified(&issued.token)
+    }
+
+    pub fn proof_key(
+        &self,
+        token: &CapabilityToken,
+        request: &ProofKeyRequest,
+    ) -> Result<SealedEnvelope, AuthError> {
+        request.answer(&token.claims, &self.keys.current())
     }
 
     pub fn issue_for_account(

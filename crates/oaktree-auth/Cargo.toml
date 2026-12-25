@@ -12,10 +12,10 @@ base64 = { workspace = true }
 globset = { workspace = true }
 hex = { workspace = true }
 memchr = { workspace = true }
-oaktree-api = { path = "../oaktree-api" }
-oaktree-core = { path = "../oaktree-core" }
-oaktree-crypto = { path = "../oaktree-crypto" }
-oaktree-storage = { path = "../oaktree-storage" }
+oaktree-api = { workspace = true }
+oaktree-core = { workspace = true }
+oaktree-crypto = { workspace = true }
+oaktree-storage = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

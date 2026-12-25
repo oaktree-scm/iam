@@ -1,0 +1,22 @@
+[package]
+name = "oaktree-iam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+oaktree-api = { path = "../oaktree-api" }
+oaktree-auth = { path = "../oaktree-auth" }
+oaktree-core = { path = "../oaktree-core" }
+oaktree-crypto = { path = "../oaktree-crypto" }
+oaktree-storage = { path = "../oaktree-storage" }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+zeroize = { workspace = true }

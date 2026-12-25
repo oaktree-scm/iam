@@ -1,8 +1,9 @@
-use crate::{PlatformError, PlatformService};
+use crate::{Iam, IamError};
 use crate::directory::{check_shown_name, find_org, validate_slug};
-use crate::operation::{Cx, PublicCx, PublicRun, Run};
+use crate::gate::{Cx, PublicCx, PublicRun, Run};
+use crate::gate::Host;
 use crate::orgs::{Member, Org, Role, enroll_member, load_member, require_org};
-use crate::secrets::{open_own_secret, store_own_secret};
+use crate::vault::{open_own_secret, store_own_secret};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use oaktree_auth::{
@@ -48,30 +49,30 @@ fn hidden(secret: &str) -> String {
     hash_domain(HashDomain::Token, secret.as_bytes()).to_hex()
 }
 
-fn take<T: DeserializeOwned>(tx: &mut Transaction, code: &str) -> Result<T, PlatformError> {
+fn take<T: DeserializeOwned>(tx: &mut Transaction, code: &str) -> Result<T, IamError> {
     let place = hidden(code);
     let held = tx.get::<T>(WAITING, &place)?.ok_or_else(|| {
-        PlatformError::Blocked("this sign-in is unknown or has expired; start again".to_string())
+        IamError::Blocked("this sign-in is unknown or has expired; start again".to_string())
     })?;
     tx.delete(WAITING, &place)?;
     Ok(held)
 }
 
-fn in_time(expires_at_ns: i64, now_ns: i64) -> Result<(), PlatformError> {
+fn in_time(expires_at_ns: i64, now_ns: i64) -> Result<(), IamError> {
     if now_ns <= expires_at_ns {
         Ok(())
     } else {
-        Err(PlatformError::Blocked("this sign-in has expired; start again".to_string()))
+        Err(IamError::Blocked("this sign-in has expired; start again".to_string()))
     }
 }
 
-impl Run for SetSso {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Connection, PlatformError> {
-        cx.service.settings().egress.check_url(&self.issuer)?;
+impl<S: Host> Run<S> for SetSso {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Connection, S::Error> {
+        cx.iam().settings().egress.check_url(&self.issuer)?;
         if self.role >= Role::Maintainer {
-            return Err(PlatformError::Validation(
+            return Err(IamError::Validation(
                 "new people get at most the 'write' role; raise it for each person".to_string(),
-            ));
+            ).into());
         }
         let org_id = cx.target().id.clone();
         let connection = Connection {
@@ -83,7 +84,7 @@ impl Run for SetSso {
             trust_email: self.trust_email,
         };
         if let Some(secret) = &self.client_secret {
-            store_own_secret(cx.service, cx.tx, &org_id, CLIENT_SECRET, secret, cx.now_ns)?;
+            store_own_secret(cx.iam(), cx.tx, &org_id, CLIENT_SECRET, secret, cx.now_ns)?;
         }
         cx.tx.put(CONNECTIONS, &org_id, &connection)?;
         cx.emit("sso.set", json!({ "connection": connection }))?;
@@ -91,37 +92,37 @@ impl Run for SetSso {
     }
 }
 
-impl Run for GetSso {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Option<Connection>, PlatformError> {
+impl<S: Host> Run<S> for GetSso {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Option<Connection>, S::Error> {
         let org_id = cx.target().id.clone();
         Ok(cx.tx.get(CONNECTIONS, &org_id)?)
     }
 }
 
-impl Run for RemoveSso {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
+impl<S: Host> Run<S> for RemoveSso {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<(), S::Error> {
         let org_id = cx.target().id.clone();
         cx.tx.delete(CONNECTIONS, &org_id)?;
         cx.emit("sso.removed", json!({}))
     }
 }
 
-fn connection_of(tx: &mut Transaction, org: &Org) -> Result<Connection, PlatformError> {
+fn connection_of(tx: &mut Transaction, org: &Org) -> Result<Connection, IamError> {
     tx.get(CONNECTIONS, &org.id)?
-        .ok_or_else(|| PlatformError::NotFound(format!("company sign-in for '{}'", org.slug)))
+        .ok_or_else(|| IamError::NotFound(format!("company sign-in for '{}'", org.slug)))
 }
 
-impl PublicRun for StartSso {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<SignInPage, PlatformError> {
+impl<S: Host> PublicRun<S> for StartSso {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<SignInPage, S::Error> {
         let input = self;
         let org = find_org(cx.tx, OrgName(&input.org))?;
         let connection = connection_of(cx.tx, &org)?;
         find_device_login(cx.tx, &input.user_code, cx.now_ns)?;
-        let issuer = cx.service.issuer(cx.tx, &connection.issuer, ISSUER_GOOD_FOR, cx.now_ns)?;
+        let issuer = cx.iam().issuer(cx.tx, &connection.issuer, ISSUER_GOOD_FOR, cx.now_ns)?;
         let endpoint = issuer.authorization_endpoint.ok_or_else(|| {
-            PlatformError::Unavailable("the identity provider has no sign-in page".to_string())
+            IamError::Unavailable("the identity provider has no sign-in page".to_string())
         })?;
-        let mut url = cx.service.settings().egress.check_url(&endpoint)?;
+        let mut url = cx.iam().settings().egress.check_url(&endpoint)?;
         let state = format!("{}{}", random_id()?, random_id()?);
         let asked = Asked {
             org_id: org.id,
@@ -135,7 +136,7 @@ impl PublicRun for StartSso {
             .append_pair("response_type", "code")
             .append_pair("scope", "openid email profile")
             .append_pair("client_id", &connection.client_id)
-            .append_pair("redirect_uri", &callback(cx.service)?)
+            .append_pair("redirect_uri", &callback(cx.iam())?)
             .append_pair("state", &state)
             .append_pair("nonce", &asked.nonce)
             .append_pair("code_challenge", &challenge)
@@ -148,12 +149,12 @@ impl PublicRun for StartSso {
     }
 }
 
-fn callback(service: &PlatformService) -> Result<String, PlatformError> {
+fn callback(service: &Iam) -> Result<String, IamError> {
     let base = Url::parse(&service.settings().public_url)
-        .map_err(|e| PlatformError::Validation(format!("the public address is wrong: {e}")))?;
+        .map_err(|e| IamError::Validation(format!("the public address is wrong: {e}")))?;
     Ok(base
         .join(CALLBACK_PATH)
-        .map_err(|e| PlatformError::Validation(e.to_string()))?
+        .map_err(|e| IamError::Validation(e.to_string()))?
         .into())
 }
 
@@ -162,15 +163,15 @@ struct TokenReply {
     id_token: String,
 }
 
-impl PublicRun for FinishSso {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<AskToConfirm, PlatformError> {
+impl<S: Host> PublicRun<S> for FinishSso {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<AskToConfirm, S::Error> {
         let input = self;
         let asked: Asked = take(cx.tx, &input.state)?;
         in_time(asked.expires_at_ns, cx.now_ns)?;
         let org = require_org(cx.tx, &asked.org_id)?;
         let connection = connection_of(cx.tx, &org)?;
         let (_, login) = find_device_login(cx.tx, &asked.user_code, cx.now_ns)?;
-        let claims = exchange(cx.service, cx.tx, &connection, &asked, &input.code, cx.now_ns)?;
+        let claims = exchange(cx.iam(), cx.tx, &connection, &asked, &input.code, cx.now_ns)?;
         let account = account_for(cx.tx, &org, &connection, &claims, cx.now_ns)?;
         let confirm = format!("{}{}", random_id()?, random_id()?);
         let answered = Answered {
@@ -190,16 +191,16 @@ impl PublicRun for FinishSso {
 }
 
 fn exchange(
-    service: &PlatformService,
+    service: &Iam,
     tx: &mut Transaction,
     connection: &Connection,
     asked: &Asked,
     code: &str,
     now_ns: i64,
-) -> Result<Map<String, Value>, PlatformError> {
+) -> Result<Map<String, Value>, IamError> {
     let issuer = service.issuer(tx, &connection.issuer, ISSUER_GOOD_FOR, now_ns)?;
     let endpoint = issuer.token_endpoint.ok_or_else(|| {
-        PlatformError::Unavailable("the identity provider has no token address".to_string())
+        IamError::Unavailable("the identity provider has no token address".to_string())
     })?;
     let mut form = Serializer::new(String::new());
     form.append_pair("grant_type", "authorization_code")
@@ -230,7 +231,7 @@ fn account_for(
     connection: &Connection,
     claims: &Map<String, Value>,
     now_ns: i64,
-) -> Result<Account, PlatformError> {
+) -> Result<Account, IamError> {
     let text = |name: &str| claims.get(name).and_then(Value::as_str).unwrap_or_default();
     let email = text("email").to_ascii_lowercase();
     if !connection.domains.is_empty() {
@@ -240,14 +241,14 @@ fn account_for(
             _ => connection.trust_email,
         };
         if !verified {
-            return Err(PlatformError::Blocked(
+            return Err(IamError::Blocked(
                 "your identity provider does not say that it verified your email address"
                     .to_string(),
             ));
         }
         let domain = email.rsplit_once('@').map(|(_, domain)| domain);
         if !domain.is_some_and(|d| connection.domains.iter().any(|held| held == d)) {
-            return Err(PlatformError::Blocked(
+            return Err(IamError::Blocked(
                 "your email address is not in a domain this organization accepts".to_string(),
             ));
         }
@@ -256,7 +257,7 @@ fn account_for(
     if let Some(id) = linked_account(tx, &org.id, subject)? {
         let account = active_account(tx, &id)?;
         if load_member(tx, &org.id, &id)?.is_none() {
-            return Err(PlatformError::Blocked(format!("'{id}' was removed from this organization")));
+            return Err(IamError::Blocked(format!("'{id}' was removed from this organization")));
         }
         return Ok(account);
     }
@@ -313,8 +314,8 @@ fn account_for(
     Ok(account)
 }
 
-impl PublicRun for ConfirmSso {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<(), PlatformError> {
+impl<S: Host> PublicRun<S> for ConfirmSso {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<(), S::Error> {
         let input = self;
         let answered: Answered = take(cx.tx, &input.confirm)?;
         in_time(answered.expires_at_ns, cx.now_ns)?;
@@ -342,8 +343,8 @@ struct Expiring {
     expires_at_ns: i64,
 }
 
-impl PlatformService {
-    pub fn forget_old_sign_ins(&self, now_ns: i64) -> Result<usize, PlatformError> {
+impl Iam {
+    pub fn forget_old_sign_ins(&self, now_ns: i64) -> Result<usize, IamError> {
         let over = |_: &str, held: &Expiring| held.expires_at_ns < now_ns;
         Ok(self.catalog().sweep(WAITING, over)?)
     }

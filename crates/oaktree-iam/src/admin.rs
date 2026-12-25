@@ -1,6 +1,6 @@
-use crate::PlatformError;
-use crate::archive::{TrustedServer, distrust_server, trust_server, trusted_servers};
-use crate::operation::{Cx, Operation, Page, PublicCx, PublicRun, Run, emit_as};
+use crate::IamError;
+use crate::gate::{Cx, Operation, Page, PublicCx, PublicRun, Run, emit_as};
+use crate::gate::Host;
 use crate::orgs::{Member, Role, enroll_member};
 use oaktree_auth::{
     AuditEntry, AuditRecord, AuditVerification, OrgName, active_account, add_key_set, read_audit,
@@ -12,16 +12,16 @@ pub use oaktree_api::admin::*;
 const PLATFORM: &str = "platform";
 const SHORTEST_REASON: usize = 10;
 
-fn audit_page<O: Operation>(
-    cx: &mut Cx<'_, O>,
+fn audit_page<S: Host, O: Operation>(
+    cx: &mut Cx<'_, O, S>,
     owner: &str,
     after: Option<&str>,
     limit: Option<u32>,
-) -> Result<Page<AuditEntry>, PlatformError> {
+) -> Result<Page<AuditEntry>, IamError> {
     let after = match after {
         Some(text) => text
             .parse()
-            .map_err(|_| PlatformError::Validation(format!("'{text}' is not a position")))?,
+            .map_err(|_| IamError::Validation(format!("'{text}' is not a position")))?,
         None => 0,
     };
     let size = Page::<AuditEntry>::size(limit);
@@ -32,17 +32,17 @@ fn audit_page<O: Operation>(
 
 macro_rules! audit_operations {
     ($list_op:ident $verify_op:ident, |$cx:ident| $owner:expr) => {
-        impl Run for $list_op {
-            fn run(&self, $cx: &mut Cx<'_, Self>) -> Result<Page<AuditEntry>, PlatformError> {
+        impl<S: Host> Run<S> for $list_op {
+            fn run(&self, $cx: &mut Cx<'_, Self, S>) -> Result<Page<AuditEntry>, S::Error> {
                 let owner: String = $owner;
-                audit_page($cx, &owner, self.after.as_deref(), self.limit)
+                Ok(audit_page($cx, &owner, self.after.as_deref(), self.limit)?)
             }
         }
 
-        impl Run for $verify_op {
-            fn run(&self, $cx: &mut Cx<'_, Self>) -> Result<AuditVerification, PlatformError> {
+        impl<S: Host> Run<S> for $verify_op {
+            fn run(&self, $cx: &mut Cx<'_, Self, S>) -> Result<AuditVerification, S::Error> {
                 let owner: String = $owner;
-                Ok(verify_audit_log($cx.service.catalog(), $cx.service.keys(), &owner)?)
+                Ok(verify_audit_log($cx.iam().catalog(), $cx.iam().keys(), &owner)?)
             }
         }
     };
@@ -54,8 +54,8 @@ audit_operations! { OrgAudit VerifyOrgAudit, |cx| cx.target().id.clone() }
 
 audit_operations! { PlatformAudit VerifyPlatformAudit, |cx| PLATFORM.to_string() }
 
-fn key_sets<O: Operation>(cx: &Cx<'_, O>) -> Vec<KeySetView> {
-    let sets = cx.service.keys().sets();
+fn key_sets<S: Host, O: Operation>(cx: &Cx<'_, O, S>) -> Vec<KeySetView> {
+    let sets = cx.iam().keys().sets();
     sets.iter()
         .map(|set| KeySetView {
             id: set.id,
@@ -66,51 +66,28 @@ fn key_sets<O: Operation>(cx: &Cx<'_, O>) -> Vec<KeySetView> {
         .collect()
 }
 
-impl Run for ListKeySets {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<KeySetView>, PlatformError> {
+impl<S: Host> Run<S> for ListKeySets {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Vec<KeySetView>, S::Error> {
         Ok(key_sets(cx))
     }
 }
 
-impl Run for RotateKeys {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<u64, PlatformError> {
-        let root = cx.service.root_key();
+impl<S: Host> Run<S> for RotateKeys {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<u64, S::Error> {
+        let root = cx.iam().root_key();
         Ok(add_key_set(cx.tx, root, self.distrust_older, cx.now_ns)?.id)
     }
 }
 
-impl Run for TrustServer {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<TrustedServer, PlatformError> {
-        let server = TrustedServer {
-            name: self.name.clone(),
-            public_key: self.public_key.clone(),
-        };
-        trust_server(cx.tx, &server)?;
-        Ok(server)
-    }
-}
-
-impl Run for DistrustServer {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
-        distrust_server(cx.tx, &self.key_id)
-    }
-}
-
-impl Run for ListTrustedServers {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<TrustedServer>, PlatformError> {
-        trusted_servers(cx.tx)
-    }
-}
-
-impl Run for RecoverOrg {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Member, PlatformError> {
+impl<S: Host> Run<S> for RecoverOrg {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Member, S::Error> {
         if self.reason.trim().len() < SHORTEST_REASON {
-            return Err(PlatformError::Validation("explain why, in a sentence".to_string()));
+            return Err(IamError::Validation("explain why, in a sentence".to_string()).into());
         }
         if !cx.permit.is_person() || self.account == cx.actor() {
-            return Err(PlatformError::Blocked(
+            return Err(IamError::Blocked(
                 "a person has to do this, and for somebody else".to_string(),
-            ));
+            ).into());
         }
         let org = crate::directory::find_org(cx.tx, OrgName(&self.org))?;
         let account = active_account(cx.tx, &self.account)?;
@@ -132,16 +109,16 @@ impl Run for RecoverOrg {
             detail: detail.clone(),
         };
         write_audit(cx.tx, &org.id, &record)?;
-        emit_as(cx.tx, &org.id, &record.actor, "org.recovered", detail, cx.now_ns)?;
+        emit_as::<S>(cx.tx, &org.id, &record.actor, "org.recovered", detail, cx.now_ns)?;
         Ok(member)
     }
 }
 
-impl PublicRun for ShowServer {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<ServerInfo, PlatformError> {
+impl<S: Host> PublicRun<S> for ShowServer {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<ServerInfo, S::Error> {
         let _input = self;
-        let keys = cx.service.keys();
-        let settings = cx.service.settings();
+        let keys = cx.iam().keys();
+        let settings = cx.iam().settings();
         Ok(ServerInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             public_url: settings.public_url.clone(),

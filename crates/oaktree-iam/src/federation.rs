@@ -1,7 +1,8 @@
-use crate::{PlatformError, PlatformService};
+use crate::{Iam, IamError};
 use crate::directory::{check_note, repo_id_by_name};
 use crate::egress::{Inbound, Outbound};
-use crate::operation::{Cx, PublicCx, PublicRun, Run};
+use crate::gate::{Cx, PublicCx, PublicRun, Run};
+use crate::gate::Host;
 use oaktree_auth::{
     AuthError, IssuedToken, Issuer, Permissions, Ttl, delete_policy, list_policies, load_issuer,
     load_policy, random_id, save_issuer, save_policy, verify_external_jwt,
@@ -32,12 +33,12 @@ fn same_issuer(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
 }
 
-impl PlatformService {
+impl Iam {
     pub fn call_json<T: DeserializeOwned>(
         &self,
         url: &str,
         form: Option<Vec<u8>>,
-    ) -> Result<T, PlatformError> {
+    ) -> Result<T, IamError> {
         let url = self.settings().egress.check_url(url)?;
         let host = url.host_str().unwrap_or_default().to_string();
         let mut headers = vec![("accept".to_string(), "application/json".to_string())];
@@ -45,7 +46,7 @@ impl PlatformService {
             let kind = "application/x-www-form-urlencoded".to_string();
             headers.push(("content-type".to_string(), kind));
         }
-        let failed = |reason: String| PlatformError::Unavailable(format!("{host}: {reason}"));
+        let failed = |reason: String| IamError::Unavailable(format!("{host}: {reason}"));
         let request = Outbound {
             asked_by: host.clone(),
             url,
@@ -61,12 +62,12 @@ impl PlatformService {
         serde_json::from_slice(&body).map_err(|e| failed(format!("its answer is unreadable: {e}")))
     }
 
-    fn fetch_issuer(&self, url: &str, now_ns: i64) -> Result<Issuer, PlatformError> {
+    fn fetch_issuer(&self, url: &str, now_ns: i64) -> Result<Issuer, IamError> {
         let base = url.trim_end_matches('/');
         let found: Discovery =
             self.call_json(&format!("{base}/.well-known/openid-configuration"), None)?;
         if !same_issuer(&found.issuer, url) {
-            return Err(PlatformError::Validation(format!(
+            return Err(IamError::Validation(format!(
                 "{url} says it is really {}",
                 found.issuer
             )));
@@ -87,7 +88,7 @@ impl PlatformService {
         url: &str,
         older_than: Ttl,
         now_ns: i64,
-    ) -> Result<Issuer, PlatformError> {
+    ) -> Result<Issuer, IamError> {
         let held = load_issuer(tx, url)?;
         if let Some(held) = &held
             && now_ns < older_than.after(held.fetched_at_ns)
@@ -111,7 +112,7 @@ impl PlatformService {
         audience: &str,
         jwt: &str,
         now_ns: i64,
-    ) -> Result<Map<String, Value>, PlatformError> {
+    ) -> Result<Map<String, Value>, IamError> {
         self.issuer(tx, issuer, KEYS_GOOD_FOR, now_ns)?;
         match verify_external_jwt(tx, issuer, audience, jwt, now_ns) {
             Err(AuthError::OidcInvalid(_)) => {
@@ -123,9 +124,9 @@ impl PlatformService {
     }
 }
 
-impl Run for SetFederation {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<FederationPolicy, PlatformError> {
-        cx.service.settings().egress.check_url(&self.issuer)?;
+impl<S: Host> Run<S> for SetFederation {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<FederationPolicy, S::Error> {
+        cx.iam().settings().egress.check_url(&self.issuer)?;
         let org_id = cx.target().id.clone();
         let refused = Permissions::PLATFORM
             .union(Permissions::ACCOUNT)
@@ -133,25 +134,25 @@ impl Run for SetFederation {
             .union(Permissions::RUNNER)
             .intersect(self.permissions);
         if !refused.is_empty() {
-            return Err(PlatformError::Validation(format!("a workload can't have: {refused}")));
+            return Err(IamError::Validation(format!("a workload can't have: {refused}")).into());
         }
         if self.subject.trim_matches(['*', '?']).is_empty() || self.audience.is_empty() {
-            return Err(PlatformError::Validation(
+            return Err(IamError::Validation(
                 "say who is trusted and for which audience; '*' alone trusts anyone".to_string(),
-            ));
+            ).into());
         }
         for text in [&self.subject, &self.audience] {
             check_note(text)?;
         }
         let id = match &self.id {
             Some(id) if load_policy(cx.tx, id)?.org_id == org_id => id.clone(),
-            Some(id) => return Err(PlatformError::NotFound(format!("federation rule {id}"))),
+            Some(id) => return Err(IamError::NotFound(format!("federation rule {id}")).into()),
             None => format!("f_{}", random_id()?),
         };
         let repo_id = match &self.repo {
             Some(name) => Some(
                 repo_id_by_name(cx.tx, &org_id, name)?
-                    .ok_or_else(|| PlatformError::NotFound(format!("repository {name}")))?,
+                    .ok_or_else(|| IamError::NotFound(format!("repository {name}")))?,
             ),
             None => None,
         };
@@ -173,37 +174,37 @@ impl Run for SetFederation {
     }
 }
 
-impl Run for ListFederation {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<FederationPolicy>, PlatformError> {
+impl<S: Host> Run<S> for ListFederation {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Vec<FederationPolicy>, S::Error> {
         let org_id = cx.target().id.clone();
         Ok(list_policies(cx.tx, &org_id)?)
     }
 }
 
-impl Run for RemoveFederation {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
+impl<S: Host> Run<S> for RemoveFederation {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<(), S::Error> {
         let org_id = cx.target().id.clone();
         if load_policy(cx.tx, &self.id)?.org_id != org_id {
-            return Err(PlatformError::NotFound(format!("federation rule {}", self.id)));
+            return Err(IamError::NotFound(format!("federation rule {}", self.id)).into());
         }
         delete_policy(cx.tx, &self.id)?;
         cx.emit("federation.removed", json!({ "rule": self.id }))
     }
 }
 
-impl PublicRun for SignInWorkload {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<IssuedToken, PlatformError> {
+impl<S: Host> PublicRun<S> for SignInWorkload {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<IssuedToken, S::Error> {
         let input = self;
         let unknown = || AuthError::ImpersonationBlocked(input.rule.clone());
         let policy = load_policy(cx.tx, &input.rule).map_err(|_| unknown())?;
-        let claims = cx.service.verify_from_issuer(
+        let claims = cx.iam().verify_from_issuer(
             cx.tx,
             &policy.issuer,
             &policy.audience,
             &input.identity_token,
             cx.now_ns,
         )?;
-        let auth = cx.service.auth();
+        let auth = cx.iam().auth();
         Ok(auth.issue_for_workload(cx.tx, policy, &claims, input.ttl_seconds, cx.now_ns)?)
     }
 }

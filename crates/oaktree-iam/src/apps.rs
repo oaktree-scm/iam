@@ -1,6 +1,7 @@
-use crate::PlatformError;
+use crate::IamError;
 use crate::directory::{check_shown_name, repo_ids_by_name, validate_slug};
-use crate::operation::{Cx, Page, PublicCx, PublicRun, Run, list_page};
+use crate::gate::{Cx, Page, PublicCx, PublicRun, Run, list_page};
+use crate::gate::Host;
 use crate::orgs::require_org;
 use oaktree_auth::{
     AuthError, IssuedToken, KeyProof, Permissions, delete_app, delete_installation,
@@ -21,12 +22,12 @@ fn forbidden_to_apps() -> Permissions {
         .union(Permissions::RUNNER)
 }
 
-fn own_app(tx: &mut Transaction, org_id: &str, id: &str) -> Result<App, PlatformError> {
+fn own_app(tx: &mut Transaction, org_id: &str, id: &str) -> Result<App, IamError> {
     let app = load_app(tx, id)?;
     if app.owner_org_id == org_id {
         Ok(app)
     } else {
-        Err(PlatformError::NotFound(format!("app {id}")))
+        Err(IamError::NotFound(format!("app {id}")))
     }
 }
 
@@ -34,24 +35,24 @@ fn own_installation(
     tx: &mut Transaction,
     org_id: &str,
     id: &str,
-) -> Result<Installation, PlatformError> {
+) -> Result<Installation, IamError> {
     let held = load_installation(tx, id)?;
     if held.org_id == org_id {
         Ok(held)
     } else {
-        Err(PlatformError::NotFound(format!("installation {id}")))
+        Err(IamError::NotFound(format!("installation {id}")))
     }
 }
 
-impl Run for SetApp {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<App, PlatformError> {
+impl<S: Host> Run<S> for SetApp {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<App, S::Error> {
         check_shown_name(&self.display_name)?;
         if self.public_keys.is_empty() || self.public_keys.len() > MOST_KEYS {
-            return Err(PlatformError::Validation(format!("an app has 1 to {MOST_KEYS} keys")));
+            return Err(IamError::Validation(format!("an app has 1 to {MOST_KEYS} keys")).into());
         }
         let refused = self.permissions.intersect(forbidden_to_apps());
         if !refused.is_empty() {
-            return Err(PlatformError::Validation(format!("an app can't have: {refused}")));
+            return Err(IamError::Validation(format!("an app can't have: {refused}")).into());
         }
         let org_id = cx.target().id.clone();
         let app = match &self.id {
@@ -62,7 +63,7 @@ impl Run for SetApp {
                     .iter()
                     .any(|old| !self.public_keys.iter().any(|new| new.key_id == old.key_id));
                 if gone {
-                    cx.service.auth().revoke_all(cx.tx, &format!("app:{id}"))?;
+                    cx.iam().auth().revoke_all(cx.tx, &format!("app:{id}"))?;
                 }
                 App {
                     display_name: self.display_name.clone(),
@@ -86,31 +87,31 @@ impl Run for SetApp {
     }
 }
 
-impl Run for ListApps {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<App>, PlatformError> {
+impl<S: Host> Run<S> for ListApps {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Page<App>, S::Error> {
         let org_id = cx.target().id.clone();
         let own = |app: &App| app.owner_org_id == org_id;
-        list_page(cx.tx, oaktree_auth::APPS, "", self.after.as_deref(), self.limit, own)
+        Ok(list_page(cx.tx, oaktree_auth::APPS, "", self.after.as_deref(), self.limit, own)?)
     }
 }
 
-impl Run for DeleteApp {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
+impl<S: Host> Run<S> for DeleteApp {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<(), S::Error> {
         let org_id = cx.target().id.clone();
         own_app(cx.tx, &org_id, &self.id)?;
-        cx.service.auth().revoke_all(cx.tx, &format!("app:{}", self.id))?;
+        cx.iam().auth().revoke_all(cx.tx, &format!("app:{}", self.id))?;
         delete_app(cx.tx, &self.id)?;
         cx.emit("app.deleted", json!({ "app": self.id }))
     }
 }
 
-impl Run for SetInstallation {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Installation, PlatformError> {
+impl<S: Host> Run<S> for SetInstallation {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Installation, S::Error> {
         let org_id = cx.target().id.clone();
         let app = load_app(cx.tx, &self.app)?;
         let beyond = self.permissions.without(app.requested_permissions);
         if !beyond.is_empty() {
-            return Err(PlatformError::Validation(format!("the app doesn't ask for: {beyond}")));
+            return Err(IamError::Validation(format!("the app doesn't ask for: {beyond}")).into());
         }
         let repo_ids = match &self.repos {
             Some(names) => {
@@ -141,18 +142,18 @@ impl Run for SetInstallation {
     }
 }
 
-impl Run for ListInstallations {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Vec<Installation>, PlatformError> {
+impl<S: Host> Run<S> for ListInstallations {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Vec<Installation>, S::Error> {
         let org_id = cx.target().id.clone();
         Ok(list_installations(cx.tx, &org_id)?)
     }
 }
 
-impl Run for RemoveInstallation {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<(), PlatformError> {
+impl<S: Host> Run<S> for RemoveInstallation {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<(), S::Error> {
         let org_id = cx.target().id.clone();
         let held = own_installation(cx.tx, &org_id, &self.id)?;
-        cx.service.auth().revoke_all(cx.tx, &format!("installation:{}", self.id))?;
+        cx.iam().auth().revoke_all(cx.tx, &format!("installation:{}", self.id))?;
         delete_installation(cx.tx, &held)?;
         cx.emit("installation.removed", json!({ "installation": self.id }))
     }
@@ -162,7 +163,7 @@ fn named_repo(
     tx: &mut Transaction,
     proof: &KeyProof,
     repo: Option<&String>,
-) -> Result<Option<String>, PlatformError> {
+) -> Result<Option<String>, IamError> {
     let Some(name) = repo else {
         return Ok(None);
     };
@@ -177,20 +178,20 @@ fn named_repo(
         .next())
 }
 
-impl PublicRun for SignInApp {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<IssuedToken, PlatformError> {
+impl<S: Host> PublicRun<S> for SignInApp {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<IssuedToken, S::Error> {
         let input = self;
         let repo_id = named_repo(cx.tx, &input.proof, input.repo.as_ref())?;
-        let auth = cx.service.auth();
+        let auth = cx.iam().auth();
         Ok(auth.issue_for_installation(cx.tx, &input.proof, repo_id, input.ttl_seconds, cx.now_ns)?)
     }
 }
 
-impl Run for ActForMe {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<IssuedToken, PlatformError> {
+impl<S: Host> Run<S> for ActForMe {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<IssuedToken, S::Error> {
         let repo_id = named_repo(cx.tx, &self.proof, self.repo.as_ref())?;
         let user = cx.permit.token();
-        let auth = cx.service.auth();
+        let auth = cx.iam().auth();
         Ok(auth.issue_app_on_behalf(
             cx.tx,
             user,

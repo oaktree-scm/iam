@@ -1,6 +1,6 @@
-use crate::PlatformError;
+use crate::IamError;
 use crate::orgs::{Fleet, Org, Role, load_fleet, load_member, load_org, team_role, teams_of};
-use crate::repos::{Repo, Visibility, load_repo};
+use oaktree_api::repos::{PathRule, Visibility};
 use oaktree_auth::{
     AuthError, CapabilityToken, Directory, Grant, Identity, OrgName, OrgRef, Permissions, RepoName,
     RepoRef, Subject, load_account, load_installation, load_policy,
@@ -8,7 +8,8 @@ use oaktree_auth::{
 use oaktree_core::{RepoPath, validate_clean_text};
 use oaktree_storage::Transaction;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 pub use oaktree_api::directory::*;
 
 const NAMES: &str = "sys.names";
@@ -21,28 +22,28 @@ pub struct NameEntry {
     pub forwarded: bool,
 }
 
-pub fn check_note(text: &str) -> Result<(), PlatformError> {
+pub fn check_note(text: &str) -> Result<(), IamError> {
     validate_clean_text(text, LONGEST_NOTE)?;
     Ok(())
 }
 
-pub fn org_id_by_name(tx: &mut Transaction, slug: &str) -> Result<Option<String>, PlatformError> {
+pub fn org_id_by_name(tx: &mut Transaction, slug: &str) -> Result<Option<String>, IamError> {
     Ok(tx.get::<NameEntry>(NAMES, slug)?.map(|entry| entry.id))
 }
 
-pub fn claim_org_name(tx: &mut Transaction, slug: &str, id: &str) -> Result<(), PlatformError> {
+pub fn claim_org_name(tx: &mut Transaction, slug: &str, id: &str) -> Result<(), IamError> {
     validate_slug(slug)?;
     claim(tx, NAMES, slug, id, slug)
 }
 
-pub fn release_org_name(tx: &mut Transaction, slug: &str, id: &str) -> Result<(), PlatformError> {
+pub fn release_org_name(tx: &mut Transaction, slug: &str, id: &str) -> Result<(), IamError> {
     if org_id_by_name(tx, slug)?.as_deref() == Some(id) {
         tx.delete(NAMES, slug)?;
     }
     Ok(())
 }
 
-pub fn forward_org_name(tx: &mut Transaction, slug: &str, id: &str) -> Result<(), PlatformError> {
+pub fn forward_org_name(tx: &mut Transaction, slug: &str, id: &str) -> Result<(), IamError> {
     forward(tx, NAMES, slug, id)
 }
 
@@ -50,7 +51,7 @@ pub fn repo_id_by_name(
     tx: &mut Transaction,
     org_id: &str,
     name: &str,
-) -> Result<Option<String>, PlatformError> {
+) -> Result<Option<String>, IamError> {
     Ok(tx
         .get::<NameEntry>(REPO_NAMES, &format!("{org_id}/{name}"))?
         .map(|entry| entry.id))
@@ -60,12 +61,12 @@ pub fn repo_ids_by_name(
     tx: &mut Transaction,
     org_id: &str,
     names: &BTreeSet<String>,
-) -> Result<BTreeSet<String>, PlatformError> {
+) -> Result<BTreeSet<String>, IamError> {
     names
         .iter()
         .map(|name| {
             repo_id_by_name(tx, org_id, name)?
-                .ok_or_else(|| PlatformError::NotFound(format!("repository {name}")))
+                .ok_or_else(|| IamError::NotFound(format!("repository {name}")))
         })
         .collect()
 }
@@ -75,7 +76,7 @@ pub fn claim_repo_name(
     org_id: &str,
     name: &str,
     id: &str,
-) -> Result<(), PlatformError> {
+) -> Result<(), IamError> {
     validate_slug(name)?;
     claim(tx, REPO_NAMES, &format!("{org_id}/{name}"), id, name)
 }
@@ -85,7 +86,7 @@ pub fn forward_repo_name(
     org_id: &str,
     name: &str,
     id: &str,
-) -> Result<(), PlatformError> {
+) -> Result<(), IamError> {
     forward(tx, REPO_NAMES, &format!("{org_id}/{name}"), id)
 }
 
@@ -93,7 +94,7 @@ pub fn release_repo_name(
     tx: &mut Transaction,
     org_id: &str,
     name: &str,
-) -> Result<(), PlatformError> {
+) -> Result<(), IamError> {
     Ok(tx.delete(REPO_NAMES, &format!("{org_id}/{name}"))?)
 }
 
@@ -103,10 +104,10 @@ fn claim(
     key: &str,
     id: &str,
     shown: &str,
-) -> Result<(), PlatformError> {
+) -> Result<(), IamError> {
     let held: Option<NameEntry> = tx.get(space, key)?;
     if held.is_some_and(|entry| !entry.forwarded && entry.id != id) {
-        return Err(PlatformError::Conflict(format!("the name '{shown}' is taken")));
+        return Err(IamError::Conflict(format!("the name '{shown}' is taken")));
     }
     let entry = NameEntry {
         id: id.to_string(),
@@ -115,7 +116,7 @@ fn claim(
     Ok(tx.put(space, key, &entry)?)
 }
 
-fn forward(tx: &mut Transaction, space: &str, key: &str, id: &str) -> Result<(), PlatformError> {
+fn forward(tx: &mut Transaction, space: &str, key: &str, id: &str) -> Result<(), IamError> {
     let entry = NameEntry {
         id: id.to_string(),
         forwarded: true,
@@ -123,17 +124,34 @@ fn forward(tx: &mut Transaction, space: &str, key: &str, id: &str) -> Result<(),
     Ok(tx.put(space, key, &entry)?)
 }
 
-fn auth_error(error: PlatformError) -> AuthError {
-    match error {
-        PlatformError::Auth(inner) => inner,
-        PlatformError::Storage(inner) => inner.into(),
-        PlatformError::NotFound(what) => AuthError::NotVisible(what),
-        other => AuthError::Refused(other.to_string()),
-    }
+pub struct Resource<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub org_id: &'a str,
+    pub visibility: Visibility,
+    pub archived: bool,
+    pub collaborators: &'a BTreeMap<String, Role>,
+    pub path_rules: &'a [PathRule],
 }
 
-#[derive(Debug, Default)]
-pub struct CatalogDirectory;
+pub trait Resources: Send + Sync {
+    fn with(
+        &self,
+        tx: &mut Transaction,
+        id: &str,
+        look: &mut dyn FnMut(&mut Transaction, &Resource<'_>) -> Result<(), IamError>,
+    ) -> Result<bool, IamError>;
+}
+
+pub struct CatalogDirectory {
+    resources: Arc<dyn Resources>,
+}
+
+impl CatalogDirectory {
+    pub fn new(resources: Arc<dyn Resources>) -> Self {
+        Self { resources }
+    }
+}
 
 struct Standing {
     permissions: Permissions,
@@ -160,7 +178,7 @@ fn fleet_of(
     tx: &mut Transaction,
     org: &Org,
     who: &Identity<'_>,
-) -> Result<Option<Fleet>, PlatformError> {
+) -> Result<Option<Fleet>, IamError> {
     match who.subject {
         Subject::Fleet { org_id, slug } if *org_id == org.id => {
             Ok(load_fleet(tx, &org.id, slug)?.filter(|fleet| !fleet.quarantined))
@@ -173,7 +191,7 @@ fn org_standing(
     tx: &mut Transaction,
     org: &Org,
     who: &Identity<'_>,
-) -> Result<Permissions, PlatformError> {
+) -> Result<Permissions, IamError> {
     Ok(match who.subject {
         Subject::Account { id } => load_member(tx, &org.id, id)?
             .map_or(Permissions::NONE, |member| member.role.permissions()),
@@ -205,9 +223,9 @@ fn org_standing(
 fn repo_standing(
     tx: &mut Transaction,
     org: &Org,
-    repo: &Repo,
+    repo: &Resource<'_>,
     who: &Identity<'_>,
-) -> Result<Standing, PlatformError> {
+) -> Result<Standing, IamError> {
     let mut standing = Standing::new(Permissions::NONE);
     match who.subject {
         Subject::Account { id } => {
@@ -221,7 +239,7 @@ fn repo_standing(
                     }
                 }
                 for team in teams_of(tx, &org.id, id)? {
-                    if let Some(role) = team_role(tx, &org.id, &team, &repo.id)? {
+                    if let Some(role) = team_role(tx, &org.id, &team, repo.id)? {
                         standing.permissions = standing.permissions.union(role.permissions());
                     }
                     standing.teams.insert(team);
@@ -233,7 +251,7 @@ fn repo_standing(
         }
         Subject::Fleet { .. } => {
             if let Some(fleet) = fleet_of(tx, org, who)?
-                && fleet.repo_ids.as_ref().is_none_or(|ids| ids.contains(&repo.id))
+                && fleet.repo_ids.as_ref().is_none_or(|ids| ids.contains(repo.id))
             {
                 standing.permissions = Role::Write.permissions();
             }
@@ -242,7 +260,7 @@ fn repo_standing(
             let installation = load_installation(tx, id)?;
             if installation.org_id == org.id
                 && !installation.suspended
-                && installation.covers_repo(&repo.id)
+                && installation.covers_repo(repo.id)
             {
                 standing.permissions = installation.permissions;
             }
@@ -277,10 +295,10 @@ fn repo_standing(
 fn limit_helpers(
     tx: &mut Transaction,
     org: &Org,
-    repo: Option<&Repo>,
+    repo: Option<&Resource<'_>>,
     who: &Identity<'_>,
     held: Permissions,
-) -> Result<Permissions, PlatformError> {
+) -> Result<Permissions, IamError> {
     let mut held = held;
     if let Some(agent) = who.agent {
         let policy = &org.agent_policy;
@@ -299,7 +317,7 @@ fn limit_helpers(
         let covered = !installation.suspended
             && installation.org_id == org.id
             && match repo {
-                Some(repo) => installation.covers_repo(&repo.id),
+                Some(repo) => installation.covers_repo(repo.id),
                 None => installation.repo_ids.is_none(),
             };
         held = if covered {
@@ -312,10 +330,10 @@ fn limit_helpers(
 }
 
 fn closed_paths(
-    repo: &Repo,
+    repo: &Resource<'_>,
     who: &Identity<'_>,
     teams: &BTreeSet<String>,
-    allowed: impl Fn(&crate::repos::PathRule) -> Option<&Vec<String>>,
+    allowed: impl Fn(&PathRule) -> Option<&Vec<String>>,
 ) -> Vec<RepoPath> {
     let subject = who.subject.key();
     let listed = |name: &String| match name.strip_prefix("team:") {
@@ -332,27 +350,19 @@ fn closed_paths(
         .collect()
 }
 
-pub fn find_org(tx: &mut Transaction, name: OrgName<'_>) -> Result<Org, PlatformError> {
-    let missing = || PlatformError::NotFound(format!("organization {}", name.0));
+pub fn find_org(tx: &mut Transaction, name: OrgName<'_>) -> Result<Org, IamError> {
+    let missing = || IamError::NotFound(format!("organization {}", name.0));
     let id = org_id_by_name(tx, name.0)?.ok_or_else(missing)?;
     load_org(tx, &id)?.ok_or_else(missing)
 }
 
-pub fn find_repo(tx: &mut Transaction, org: &Org, name: &str) -> Result<Repo, PlatformError> {
-    let missing = || PlatformError::NotFound(format!("repository {}/{name}", org.slug));
-    let id = repo_id_by_name(tx, &org.id, name)?.ok_or_else(missing)?;
-    load_repo(tx, &id)?
-        .filter(|repo| repo.deleted_at_ns.is_none())
-        .ok_or_else(missing)
-}
-
-pub fn grant_on_repo(
+pub fn grant_on(
     tx: &mut Transaction,
     who: &Identity<'_>,
-    repo: &Repo,
-) -> Result<Grant<RepoRef>, PlatformError> {
-    let org = load_org(tx, &repo.org_id)?
-        .ok_or_else(|| PlatformError::NotFound(format!("repository {}", repo.name)))?;
+    repo: &Resource<'_>,
+) -> Result<Grant<RepoRef>, IamError> {
+    let org = load_org(tx, repo.org_id)?
+        .ok_or_else(|| IamError::NotFound(format!("repository {}", repo.name)))?;
     org.check_open()?;
     let standing = repo_standing(tx, &org, repo, who)?;
     let mut held = limit_helpers(tx, &org, Some(repo), who, standing.permissions)?;
@@ -361,8 +371,8 @@ pub fn grant_on_repo(
     }
     Ok(Grant {
         target: RepoRef {
-            id: repo.id.clone(),
-            name: repo.name.clone(),
+            id: repo.id.to_string(),
+            name: repo.name.to_string(),
             org: OrgRef {
                 id: org.id,
                 slug: org.slug,
@@ -374,17 +384,17 @@ pub fn grant_on_repo(
     })
 }
 
-pub fn load_repo_grant(
+pub fn permissions_on(
     tx: &mut Transaction,
     token: &CapabilityToken,
-    repo: &Repo,
-) -> Result<Permissions, PlatformError> {
+    repo: &Resource<'_>,
+) -> Result<Permissions, IamError> {
     let claims = &token.claims;
     let outside = |held: &Option<String>, id: &str| held.as_ref().is_some_and(|held| held != id);
-    if outside(&claims.limits.org_id, &repo.org_id) || outside(&claims.limits.repo_id, &repo.id) {
+    if outside(&claims.limits.org_id, repo.org_id) || outside(&claims.limits.repo_id, repo.id) {
         return Ok(Permissions::NONE);
     }
-    let grant = grant_on_repo(tx, &claims.identity(), repo)?;
+    let grant = grant_on(tx, &claims.identity(), repo)?;
     Ok(grant.permissions.intersect(claims.limits.permissions))
 }
 
@@ -395,7 +405,7 @@ impl Directory for CatalogDirectory {
         who: &Identity<'_>,
         name: OrgName<'_>,
     ) -> Result<Grant<OrgRef>, AuthError> {
-        let grant = |tx: &mut Transaction| -> Result<Grant<OrgRef>, PlatformError> {
+        let grant = |tx: &mut Transaction| -> Result<Grant<OrgRef>, IamError> {
             let org = find_org(tx, name)?;
             org.check_open()?;
             let standing = org_standing(tx, &org, who)?;
@@ -406,7 +416,7 @@ impl Directory for CatalogDirectory {
             };
             Ok(Grant::open(target, held))
         };
-        grant(tx).map_err(auth_error)
+        Ok(grant(tx)?)
     }
 
     fn repo_grant(
@@ -415,12 +425,19 @@ impl Directory for CatalogDirectory {
         who: &Identity<'_>,
         name: RepoName<'_>,
     ) -> Result<Grant<RepoRef>, AuthError> {
-        let grant = |tx: &mut Transaction| -> Result<Grant<RepoRef>, PlatformError> {
+        let grant = |tx: &mut Transaction| -> Result<Grant<RepoRef>, IamError> {
             let org = find_org(tx, OrgName(name.org))?;
-            let repo = find_repo(tx, &org, name.repo)?;
-            grant_on_repo(tx, who, &repo)
+            let missing =
+                || IamError::NotFound(format!("repository {}/{}", org.slug, name.repo));
+            let id = repo_id_by_name(tx, &org.id, name.repo)?.ok_or_else(missing)?;
+            let mut held = None;
+            self.resources.with(tx, &id, &mut |tx, repo| {
+                held = Some(grant_on(tx, who, repo)?);
+                Ok(())
+            })?;
+            held.ok_or_else(missing)
         };
-        grant(tx).map_err(auth_error)
+        Ok(grant(tx)?)
     }
 
     fn is_platform_admin(

@@ -1,8 +1,8 @@
-use crate::{PlatformError, PlatformService};
+use crate::{Iam, IamError};
 use crate::directory::{check_shown_name, find_org, repo_id_by_name, validate_slug};
-use crate::operation::{Cx, Page, PublicCx, PublicRun, Run, list_page};
+use crate::gate::{Cx, Page, PublicCx, PublicRun, Run, list_page};
+use crate::gate::Host;
 use crate::orgs::{Member, Role, drop_member, found_org, load_member};
-use crate::repos::add_collaborator;
 use oaktree_auth::{
     AdminRepo, Binding, Delegation, IssuedToken, Narrow, Narrowing, OrgName, Permissions,
     ProofKeyRequest, RepoName, RepoRef, Subject, Ttl, account_key_name, active_account,
@@ -18,17 +18,17 @@ pub use oaktree_api::accounts::*;
 const CODES: &str = "sys.enrollment_codes";
 const OPERATOR: &str = "sys.operator";
 
-pub(crate) fn own_account(tx: &mut Transaction, subject: &Subject) -> Result<Account, PlatformError> {
+pub fn own_account(tx: &mut Transaction, subject: &Subject) -> Result<Account, IamError> {
     match subject {
         Subject::Account { id } => Ok(active_account(tx, id)?),
-        _ => Err(PlatformError::Blocked("this token doesn't belong to an account".to_string())),
+        _ => Err(IamError::Blocked("this token doesn't belong to an account".to_string())),
     }
 }
 
-fn unmanaged_account(tx: &mut Transaction, subject: &Subject) -> Result<Account, PlatformError> {
+fn unmanaged_account(tx: &mut Transaction, subject: &Subject) -> Result<Account, IamError> {
     let account = own_account(tx, subject)?;
     match account.managed_by {
-        Some(_) => Err(PlatformError::Blocked(
+        Some(_) => Err(IamError::Blocked(
             "your organization manages this account; sign in through it on each machine".to_string(),
         )),
         None => Ok(account),
@@ -42,16 +42,16 @@ pub fn open_account(
     public_key: HybridPublicKey,
     platform_admin: bool,
     now_ns: i64,
-) -> Result<Account, PlatformError> {
+) -> Result<Account, IamError> {
     validate_slug(id)?;
     check_shown_name(&display_name)?;
     if id.starts_with("svc.") {
-        return Err(PlatformError::Validation(
+        return Err(IamError::Validation(
             "names starting with 'svc.' are kept for service accounts".to_string(),
         ));
     }
     if load_account(tx, id)?.is_some() {
-        return Err(PlatformError::Conflict(format!("the name '{id}' is taken")));
+        return Err(IamError::Conflict(format!("the name '{id}' is taken")));
     }
     found_org(tx, id, display_name.clone(), id, true, now_ns)?;
     let account = Account {
@@ -83,7 +83,7 @@ pub fn resolve_limits(
     limits: &Limits,
     tx: &mut Transaction,
     held: Permissions,
-) -> Result<Narrowing, PlatformError> {
+) -> Result<Narrowing, IamError> {
     let org_id = match &limits.org {
         Some(slug) => Some(find_org(tx, OrgName(slug))?.id),
         None => None,
@@ -92,10 +92,10 @@ pub fn resolve_limits(
         (_, None) => None,
         (Some(org_id), Some(name)) => Some(
             repo_id_by_name(tx, org_id, name)?
-                .ok_or_else(|| PlatformError::NotFound(format!("repository {name}")))?,
+                .ok_or_else(|| IamError::NotFound(format!("repository {name}")))?,
         ),
         (None, Some(_)) => {
-            return Err(PlatformError::Validation(
+            return Err(IamError::Validation(
                 "name the organization as well as the repository".to_string(),
             ));
         }
@@ -108,8 +108,8 @@ pub fn resolve_limits(
     })
 }
 
-impl Run for ShowAccount {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<WhoAmI, PlatformError> {
+impl<S: Host> Run<S> for ShowAccount {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<WhoAmI, S::Error> {
         let claims = &cx.permit.token().claims;
         let account = own_account(cx.tx, &claims.subject).ok();
         let runs_it = account.as_ref().is_some_and(|account| account.platform_admin);
@@ -126,10 +126,10 @@ impl Run for ShowAccount {
     }
 }
 
-impl Run for GetAccount {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Profile, PlatformError> {
+impl<S: Host> Run<S> for GetAccount {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Profile, S::Error> {
         let account = load_account(cx.tx, &self.account)?
-            .ok_or_else(|| PlatformError::NotFound(format!("account {}", self.account)))?;
+            .ok_or_else(|| IamError::NotFound(format!("account {}", self.account)))?;
         Ok(Profile {
             id: account.id,
             display_name: account.display_name,
@@ -139,8 +139,8 @@ impl Run for GetAccount {
     }
 }
 
-impl Run for ListAccounts {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<AccountView>, PlatformError> {
+impl<S: Host> Run<S> for ListAccounts {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Page<AccountView>, S::Error> {
         let all = |_: &Account| true;
         let page: Page<Account> =
             list_page(cx.tx, "sys.accounts", "", self.after.as_deref(), self.limit, all)?;
@@ -148,8 +148,8 @@ impl Run for ListAccounts {
     }
 }
 
-impl Run for UpdateAccount {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountView, PlatformError> {
+impl<S: Host> Run<S> for UpdateAccount {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<AccountView, S::Error> {
         check_shown_name(&self.display_name)?;
         let mut account = own_account(cx.tx, cx.permit.subject())?;
         account.display_name.clone_from(&self.display_name);
@@ -158,27 +158,27 @@ impl Run for UpdateAccount {
     }
 }
 
-impl Run for AdministerAccount {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountView, PlatformError> {
+impl<S: Host> Run<S> for AdministerAccount {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<AccountView, S::Error> {
         let mut account = load_account(cx.tx, &self.account)?
-            .ok_or_else(|| PlatformError::NotFound(format!("account {}", self.account)))?;
+            .ok_or_else(|| IamError::NotFound(format!("account {}", self.account)))?;
         if account.id == cx.actor() {
-            return Err(PlatformError::Conflict(
+            return Err(IamError::Conflict(
                 "ask another administrator to change your own account".to_string(),
-            ));
+            ).into());
         }
         account.disabled = self.disabled.unwrap_or(account.disabled);
         account.platform_admin = self.platform_admin.unwrap_or(account.platform_admin);
         save_account(cx.tx, &account)?;
-        cx.service
+        cx.iam()
             .auth()
             .revoke_all(cx.tx, &format!("account:{}", account.id))?;
         Ok(account.into())
     }
 }
 
-impl Run for AddKey {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<KeyView, PlatformError> {
+impl<S: Host> Run<S> for AddKey {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<KeyView, S::Error> {
         check_shown_name(&self.label)?;
         let mut account = unmanaged_account(cx.tx, cx.permit.subject())?;
         let held = &cx.permit.token().claims.limits;
@@ -202,33 +202,33 @@ impl Run for AddKey {
     }
 }
 
-impl Run for RemoveKey {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<KeyView, PlatformError> {
+impl<S: Host> Run<S> for RemoveKey {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<KeyView, S::Error> {
         let mut account = own_account(cx.tx, cx.permit.subject())?;
         let usable = account.keys.iter().filter(|k| k.is_usable(cx.now_ns)).count();
         let key = account
             .keys
             .iter_mut()
             .find(|k| k.public_key.key_id_hex() == self.key_id && k.removed_at_ns.is_none())
-            .ok_or_else(|| PlatformError::NotFound(format!("key {}", self.key_id)))?;
+            .ok_or_else(|| IamError::NotFound(format!("key {}", self.key_id)))?;
         if usable <= 1 && key.is_usable(cx.now_ns) {
-            return Err(PlatformError::Conflict(
+            return Err(IamError::Conflict(
                 "this is your only key; add another before removing it".to_string(),
-            ));
+            ).into());
         }
         key.removed_at_ns = Some(cx.now_ns);
         let view = KeyView::from(&*key);
         let name = account_key_name(&account.id, &key.public_key.key_id);
         save_account(cx.tx, &account)?;
-        cx.service.auth().revoke_all(cx.tx, &name)?;
+        cx.iam().auth().revoke_all(cx.tx, &name)?;
         Ok(view)
     }
 }
 
-impl Run for ApproveDevice {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<ApprovedDevice, PlatformError> {
+impl<S: Host> Run<S> for ApproveDevice {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<ApprovedDevice, S::Error> {
         if !cx.permit.is_person() {
-            return Err(PlatformError::Blocked("a person has to approve this".to_string()));
+            return Err(IamError::Blocked("a person has to approve this".to_string()).into());
         }
         let mut account = unmanaged_account(cx.tx, cx.permit.subject())?;
         let (_, login) = find_device_login(cx.tx, &self.user_code, cx.now_ns)?;
@@ -244,11 +244,11 @@ impl Run for ApproveDevice {
     }
 }
 
-impl Run for CreateToken {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<IssuedToken, PlatformError> {
+impl<S: Host> Run<S> for CreateToken {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<IssuedToken, S::Error> {
         let token = cx.permit.token();
         let limits = resolve_limits(&self.limits, cx.tx, token.claims.limits.permissions)?;
-        Ok(cx.service.auth().delegate(
+        Ok(cx.iam().auth().delegate(
             cx.tx,
             token,
             Delegation {
@@ -257,9 +257,9 @@ impl Run for CreateToken {
                 ttl: self.ttl_seconds,
                 binding: match (&self.bound_key, self.loose) {
                     (Some(_), true) => {
-                        return Err(PlatformError::Validation(
+                        return Err(IamError::Validation(
                             "a token can't be bound to a key and loose".to_string(),
-                        ));
+                        ).into());
                     }
                     (Some(key), false) => Binding::To(key.key_id),
                     (None, true) => Binding::Loose,
@@ -271,9 +271,9 @@ impl Run for CreateToken {
     }
 }
 
-impl Run for AskForProofKey {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<SealedEnvelope, PlatformError> {
-        Ok(cx.service.auth().proof_key(
+impl<S: Host> Run<S> for AskForProofKey {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<SealedEnvelope, S::Error> {
+        Ok(cx.iam().auth().proof_key(
             cx.permit.token(),
             &ProofKeyRequest {
                 public_key: self.public_key.clone(),
@@ -284,66 +284,66 @@ impl Run for AskForProofKey {
     }
 }
 
-impl Run for ListTokens {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<Page<oaktree_auth::TokenRecord>, PlatformError> {
+impl<S: Host> Run<S> for ListTokens {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Page<oaktree_auth::TokenRecord>, S::Error> {
         let prefix = format!("{}/", cx.permit.sponsor());
         let now = cx.now_ns;
-        list_page(
+        Ok(list_page(
             cx.tx,
             oaktree_auth::TOKEN_RECORDS,
             &prefix,
             self.after.as_deref(),
             self.limit,
             |record: &oaktree_auth::TokenRecord| record.expires_at_ns >= now,
-        )
+        )?)
     }
 }
 
-impl Run for RevokeToken {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<oaktree_auth::TokenRecord, PlatformError> {
+impl<S: Host> Run<S> for RevokeToken {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<oaktree_auth::TokenRecord, S::Error> {
         let place = format!("{}/{}", cx.permit.sponsor(), self.token_id);
         let record: oaktree_auth::TokenRecord = cx
             .tx
             .get(oaktree_auth::TOKEN_RECORDS, &place)?
-            .ok_or_else(|| PlatformError::NotFound(format!("token {}", self.token_id)))?;
+            .ok_or_else(|| IamError::NotFound(format!("token {}", self.token_id)))?;
         let mine = &cx.permit.token().claims;
         let agent_may = mine.token_id == self.token_id
             || record.ancestors.contains(&mine.token_id);
         if (mine.agent.is_some() || mine.via_installation.is_some()) && !agent_may {
-            return Err(PlatformError::Blocked(
+            return Err(IamError::Blocked(
                 "an agent or an app can only revoke its own tokens and those it created".to_string(),
-            ));
+            ).into());
         }
-        cx.service
+        cx.iam()
             .auth()
             .revoke_token(cx.tx, &self.token_id, cx.now_ns)?;
         Ok(record)
     }
 }
 
-impl Run for SignOutEverywhere {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<u64, PlatformError> {
+impl<S: Host> Run<S> for SignOutEverywhere {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<u64, S::Error> {
         let sponsor = cx.permit.sponsor();
-        Ok(cx.service.auth().revoke_all(cx.tx, &sponsor)?)
+        Ok(cx.iam().auth().revoke_all(cx.tx, &sponsor)?)
     }
 }
 
-impl Run for CreateServiceAccount {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountView, PlatformError> {
+impl<S: Host> Run<S> for CreateServiceAccount {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<AccountView, S::Error> {
         validate_slug(&self.name)?;
         if self.role >= Role::Maintainer {
-            return Err(PlatformError::Validation(
+            return Err(IamError::Validation(
                 "a service account can have at most the 'write' role".to_string(),
-            ));
+            ).into());
         }
         let org = cx.target().clone();
         let id = format!("svc.{}.{}", org.slug, self.name);
         if load_account(cx.tx, &id)?.is_some() {
-            return Err(PlatformError::Conflict(format!("'{id}' already exists")));
+            return Err(IamError::Conflict(format!("'{id}' already exists")).into());
         }
         let mut key = first_key(self.public_key.clone(), "service key", cx.now_ns);
         if self.limits.org.as_ref().is_some_and(|other| *other != org.slug) {
-            return Err(PlatformError::Validation(format!("it can only work in '{}'", org.slug)));
+            return Err(IamError::Validation(format!("it can only work in '{}'", org.slug)).into());
         }
         let own = Limits {
             org: Some(org.slug.clone()),
@@ -355,15 +355,15 @@ impl Run for CreateServiceAccount {
                     org: &org.slug,
                     repo: name,
                 };
-                let repo = cx.permit_for::<AdminRepo, RepoRef>(place)?.target().id.clone();
-                add_collaborator(cx.tx, &repo, &id, self.role)?;
+                let permit = cx.permit_for::<AdminRepo, RepoRef>(place)?;
+                S::share(cx.tx, permit.target(), &id, self.role)?;
                 Role::Member
             }
             None => self.role,
         };
         key.limits = resolve_limits(&own, cx.tx, self.role.permissions())?;
         if !self.role.permissions().contains(key.limits.permissions) {
-            return Err(PlatformError::Validation("the role does not allow that much".to_string()));
+            return Err(IamError::Validation("the role does not allow that much".to_string()).into());
         }
         let display_name = self.display_name.clone().unwrap_or_else(|| id.clone());
         check_shown_name(&display_name)?;
@@ -394,19 +394,19 @@ impl Run for CreateServiceAccount {
     }
 }
 
-impl Run for RemoveServiceAccount {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<AccountView, PlatformError> {
+impl<S: Host> Run<S> for RemoveServiceAccount {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<AccountView, S::Error> {
         let org_id = cx.target().id.clone();
-        let unknown = || PlatformError::NotFound(format!("service account '{}'", self.account));
+        let unknown = || IamError::NotFound(format!("service account '{}'", self.account));
         let mut account = load_account(cx.tx, &self.account)?.ok_or_else(unknown)?;
         if !matches!(&account.kind, AccountKind::Service { org_id: owner } if *owner == org_id) {
-            return Err(unknown());
+            return Err(unknown().into());
         }
         account.disabled = true;
         save_account(cx.tx, &account)?;
-        cx.service.auth().revoke_all(cx.tx, &format!("account:{}", account.id))?;
+        cx.iam().auth().revoke_all(cx.tx, &format!("account:{}", account.id))?;
         if load_member(cx.tx, &org_id, &account.id)?.is_some() {
-            drop_member(cx.service.auth(), cx.tx, &org_id, &account.id)?;
+            drop_member(cx.iam().auth(), cx.tx, &org_id, &account.id)?;
         }
         cx.emit("service_account.removed", json!({ "account": account.id }))?;
         Ok(account.into())
@@ -421,12 +421,12 @@ struct EnrollmentCode {
     expires_at_ns: i64,
 }
 
-impl Run for InviteAccount {
-    fn run(&self, cx: &mut Cx<'_, Self>) -> Result<IssuedCode, PlatformError> {
+impl<S: Host> Run<S> for InviteAccount {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<IssuedCode, S::Error> {
         if let Some(account) = &self.recovers {
             active_account(cx.tx, account)?;
         }
-        issue_code(cx.tx, self.recovers.clone(), false, self.ttl_seconds, cx.now_ns)
+        Ok(issue_code(cx.tx, self.recovers.clone(), false, self.ttl_seconds, cx.now_ns)?)
     }
 }
 
@@ -436,7 +436,7 @@ fn issue_code(
     platform_admin: bool,
     ttl: Ttl,
     now_ns: i64,
-) -> Result<IssuedCode, PlatformError> {
+) -> Result<IssuedCode, IamError> {
     let issued = IssuedCode {
         code: random_id()?,
         expires_at_ns: ttl.after(now_ns),
@@ -450,9 +450,9 @@ fn issue_code(
     Ok(issued)
 }
 
-impl PlatformService {
-    pub fn first_operator_code(&self, now_ns: i64) -> Result<Option<IssuedCode>, PlatformError> {
-        let (issued, _) = self.catalog().transact(|tx| -> Result<_, PlatformError> {
+impl Iam {
+    pub fn first_operator_code(&self, now_ns: i64) -> Result<Option<IssuedCode>, IamError> {
+        let (issued, _) = self.catalog().transact(|tx| -> Result<_, IamError> {
             if tx.get::<String>(OPERATOR, "first")?.is_some() {
                 return Ok(None);
             }
@@ -470,43 +470,43 @@ fn take_code(
     tx: &mut Transaction,
     code: &str,
     now_ns: i64,
-) -> Result<EnrollmentCode, PlatformError> {
+) -> Result<EnrollmentCode, IamError> {
     let key = code_key(code);
     let held = tx
         .get::<EnrollmentCode>(CODES, &key)?
         .filter(|held| now_ns <= held.expires_at_ns)
-        .ok_or_else(|| PlatformError::Blocked("that code is wrong or has expired".to_string()))?;
+        .ok_or_else(|| IamError::Blocked("that code is wrong or has expired".to_string()))?;
     tx.delete(CODES, &key)?;
     Ok(held)
 }
 
-impl PublicRun for Register {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<AccountView, PlatformError> {
+impl<S: Host> PublicRun<S> for Register {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<AccountView, S::Error> {
         let input = self;
         let admin = match &input.code {
             Some(code) => {
                 let held = take_code(cx.tx, code, cx.now_ns)?;
                 if held.recovers.is_some() {
-                    return Err(PlatformError::Validation(
+                    return Err(IamError::Validation(
                         "that is a recovery code; use it to recover the account".to_string(),
-                    ));
+                    ).into());
                 }
                 held.platform_admin
             }
-            None if cx.service.settings().open_sign_up => {
-                cx.service.count_sign_up(cx.tx, cx.peer, cx.now_ns)?;
+            None if cx.iam().settings().open_sign_up => {
+                cx.iam().count_sign_up(cx.tx, cx.peer, cx.now_ns)?;
                 false
             }
             None => {
-                return Err(PlatformError::Blocked(
+                return Err(IamError::Blocked(
                     "you need an invitation code to open an account here; ask whoever runs this server, \
                      and give it as 'code'"
                         .to_string(),
-                ));
+                ).into());
             }
         };
         if admin && cx.tx.get::<String>(OPERATOR, "first")?.is_some() {
-            return Err(PlatformError::Blocked("this installation has an operator".to_string()));
+            return Err(IamError::Blocked("this installation has an operator".to_string()).into());
         }
         if admin {
             cx.tx.put(OPERATOR, "first", &input.account)?;
@@ -517,11 +517,11 @@ impl PublicRun for Register {
     }
 }
 
-impl PublicRun for Recover {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<AccountView, PlatformError> {
+impl<S: Host> PublicRun<S> for Recover {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<AccountView, S::Error> {
         let input = self;
         let id = take_code(cx.tx, &input.code, cx.now_ns)?.recovers.ok_or_else(|| {
-            PlatformError::Validation("that code opens an account; it can't recover one".to_string())
+            IamError::Validation("that code opens an account; it can't recover one".to_string())
         })?;
         let mut account = active_account(cx.tx, &id)?;
         for key in &mut account.keys {
@@ -529,17 +529,17 @@ impl PublicRun for Recover {
         }
         add_account_key(&mut account, first_key(input.public_key.clone(), "recovered", cx.now_ns))?;
         save_account(cx.tx, &account)?;
-        cx.service.auth().revoke_all(cx.tx, &format!("account:{id}"))?;
+        cx.iam().auth().revoke_all(cx.tx, &format!("account:{id}"))?;
         Ok(account.into())
     }
 }
 
-impl PublicRun for SignIn {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<IssuedToken, PlatformError> {
+impl<S: Host> PublicRun<S> for SignIn {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<IssuedToken, S::Error> {
         let input = self;
         let (account, key) = check_sign_in(cx.tx, &input.proof, cx.now_ns)?;
         let wanted = resolve_limits(&input.limits, cx.tx, key.limits.permissions)?;
-        Ok(cx.service.auth().issue_for_account(
+        Ok(cx.iam().auth().issue_for_account(
             cx.tx,
             &account,
             &key,
@@ -550,8 +550,8 @@ impl PublicRun for SignIn {
     }
 }
 
-impl PublicRun for StartDevice {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<DeviceLoginStarted, PlatformError> {
+impl<S: Host> PublicRun<S> for StartDevice {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<DeviceLoginStarted, S::Error> {
         let input = self;
         check_shown_name(&input.label)?;
         let key = input.public_key.clone();
@@ -565,8 +565,8 @@ impl PublicRun for StartDevice {
     }
 }
 
-impl PublicRun for FinishDevice {
-    fn run(&self, cx: &mut PublicCx<'_>) -> Result<Option<String>, PlatformError> {
+impl<S: Host> PublicRun<S> for FinishDevice {
+    fn run(&self, cx: &mut PublicCx<'_, S>) -> Result<Option<String>, S::Error> {
         let input = self;
         Ok(finish_device_login(cx.tx, &input.device_code, cx.now_ns)?)
     }

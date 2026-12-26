@@ -1,5 +1,7 @@
 use crate::{Iam, IamError};
+use oaktree_api::pipeline_spec::matches_any;
 use oaktree_api::secrets::SecretInfo;
+use oaktree_auth::{Action, Permit, RepoRef};
 use oaktree_crypto::{
     CryptoError, KeyRing, SealedEnvelope, aead_open_dek, aead_seal_dek, fill_random,
 };
@@ -9,6 +11,73 @@ use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 pub const SECRETS: &str = "repo.secrets";
+
+pub struct SecretUse<'a> {
+    pub repo_id: &'a str,
+    pub org_id: &'a str,
+    pub trusted: bool,
+    pub on_branch: Option<&'a str>,
+    pub environment: Option<&'a str>,
+}
+
+pub fn check_secret_use(info: &SecretInfo, wanted: &SecretUse<'_>) -> Result<(), IamError> {
+    let name = &info.name;
+    if !wanted.trusted {
+        return Err(IamError::Blocked(format!(
+            "'{name}' is not given to code from outside the project"
+        )));
+    }
+    if let Some(ids) = &info.repo_ids
+        && !ids.contains(wanted.repo_id)
+    {
+        return Err(IamError::Blocked(format!(
+            "'{name}' is not shared with this repository"
+        )));
+    }
+    if let Some(environment) = &info.environment
+        && wanted.environment != Some(environment)
+    {
+        return Err(IamError::Blocked(format!(
+            "'{name}' is only for deployments to '{environment}'"
+        )));
+    }
+    if !info.branches.is_empty()
+        && !wanted
+            .on_branch
+            .is_some_and(|branch| matches_any(&info.branches, branch))
+    {
+        return Err(IamError::Blocked(format!(
+            "'{name}' is only for changes that landed on {}",
+            info.branches.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+pub fn check_secret_call<A: Action>(
+    permit: &Permit<A, RepoRef>,
+    info: &SecretInfo,
+    host: &str,
+) -> Result<(), IamError> {
+    let shared = info
+        .repo_ids
+        .as_ref()
+        .is_none_or(|ids| ids.contains(&permit.target().id));
+    if !shared || !info.hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+        return Err(IamError::Blocked(format!(
+            "'{}' may not be sent to {host}",
+            info.name
+        )));
+    }
+    let is_limited = info.environment.is_some() || !info.branches.is_empty();
+    if is_limited {
+        permit.check_person(&format!(
+            "'{}' is only for some branches or environments, so only a person can use it here",
+            info.name
+        ))?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSecret {

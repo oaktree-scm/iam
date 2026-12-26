@@ -1,12 +1,15 @@
 use crate::AuthError;
-use crate::accounts::{Account, AccountKey, active_account, load_account};
+use crate::accounts::{Account, AccountKey, KeyProof, active_account, check_proof, load_account};
 use crate::audit::DenialLog;
 use crate::clock::Ttl;
 use crate::dpop::{DpopVerifier, ProofKeyRequest, answer};
 use crate::permissions::{Action, Permissions};
 use crate::permit::{Directory, Grant, Granted, Permit};
 use crate::rate_limit::{GcraConfig, GcraRateLimiter, RateDecision};
-use crate::token::{AgentPassport, CapabilityToken, Narrow, Narrowing, Subject, random_id};
+use crate::token::{
+    AgentPassport, CapabilityToken, JobIdentity, Narrow, Narrowing, Subject, random_id,
+};
+use oaktree_api::runners::{RUNNER_SIGN_IN, Runner};
 use oaktree_core::{Changeset, validate_identifier};
 use oaktree_crypto::{HybridPublicKey, KeyRing, SealedEnvelope};
 use oaktree_storage::{MvccCatalog, StorageError, Transaction};
@@ -26,6 +29,7 @@ const TOKENS_PER_SHARD: usize = 1024;
 pub struct Presented<'a> {
     pub peer: &'a str,
     pub bearer: Option<&'a str>,
+    pub has_authorization_header: bool,
     pub proof: Option<&'a str>,
     pub method: &'a str,
     pub path: &'a str,
@@ -165,6 +169,18 @@ impl AuthEngine {
         &self.denials
     }
 
+    pub fn admit(
+        &self,
+        presented: &Presented<'_>,
+        open: bool,
+        now_ns: i64,
+    ) -> Result<Caller, AuthError> {
+        if presented.bearer.is_none() && !presented.has_authorization_header && open {
+            return self.admit_anonymous(presented.peer, now_ns);
+        }
+        self.authenticate(presented, now_ns)
+    }
+
     pub fn authenticate(
         &self,
         presented: &Presented<'_>,
@@ -274,6 +290,20 @@ impl AuthEngine {
                 Err(AuthError::RateLimited { retry_after_ms })
             }
         }
+    }
+
+    pub fn authorize_route<A: Action, S: Granted>(
+        &self,
+        tx: &mut Transaction,
+        caller: &Caller,
+        name: S::Name<'_>,
+        now_ns: i64,
+    ) -> Result<Permit<A, S>, AuthError> {
+        if !matches!(caller.token.claims.subject, Subject::Anonymous { .. }) {
+            let sponsor = caller.token.claims.subject.key();
+            self.charge(&sponsor, A::COST, now_ns)?;
+        }
+        self.authorize::<A, S>(tx, caller, name, now_ns)
     }
 
     pub fn authorize<A: Action, S: Granted>(
@@ -446,6 +476,73 @@ impl AuthEngine {
                 bound_key_id: Some(key.public_key.key_id),
                 ttl,
                 revocable_by: vec![account_key_name(&account.id, &key.public_key.key_id)],
+            },
+            now_ns,
+        )
+    }
+
+    pub fn issue_for_runner(
+        &self,
+        tx: &mut Transaction,
+        runner: &Runner,
+        proof: &KeyProof,
+        ttl: Ttl,
+        now_ns: i64,
+    ) -> Result<IssuedToken, AuthError> {
+        check_proof(proof, tx, RUNNER_SIGN_IN, &runner.public_key, now_ns)?;
+        let subject = Subject::Runner {
+            id: runner.id.clone(),
+        };
+        self.issue(
+            tx,
+            None,
+            NewToken {
+                actor: subject.key(),
+                subject,
+                agent: None,
+                limits: Narrowing {
+                    org_id: runner.org_id.clone(),
+                    ..Narrowing::unrestricted(Permissions::RUNNER)
+                },
+                via_installation: None,
+                bound_key_id: Some(runner.public_key.key_id),
+                ttl,
+                revocable_by: Vec::new(),
+            },
+            now_ns,
+        )
+    }
+
+    pub fn issue_for_job(
+        &self,
+        tx: &mut Transaction,
+        org_id: &str,
+        repo_id: &str,
+        job: JobIdentity,
+        ttl: Ttl,
+        now_ns: i64,
+    ) -> Result<IssuedToken, AuthError> {
+        let permissions = Permissions::READ_REPO
+            .union(Permissions::READ_ARTIFACTS)
+            .union(Permissions::WRITE_ARTIFACTS)
+            .union(Permissions::UPLOAD);
+        self.issue(
+            tx,
+            None,
+            NewToken {
+                actor: job.key(),
+                subject: Subject::Job(job),
+                agent: None,
+                limits: Narrowing {
+                    org_id: Some(org_id.to_string()),
+                    repo_id: Some(repo_id.to_string()),
+                    permissions,
+                    write_paths: Vec::new(),
+                },
+                via_installation: None,
+                bound_key_id: None,
+                ttl,
+                revocable_by: Vec::new(),
             },
             now_ns,
         )

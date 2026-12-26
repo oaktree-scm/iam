@@ -2,12 +2,15 @@ use crate::{Iam, IamError};
 use crate::directory::{check_shown_name, find_org, repo_id_by_name, validate_slug};
 use crate::gate::{Cx, Page, PublicCx, PublicRun, Run, list_page};
 use crate::gate::Host;
-use crate::orgs::{Member, Role, drop_member, found_org, load_member};
+use crate::orgs::{
+    Member, Role, check_confirm_name, close_org, drop_member, found_org, invitations_of,
+    load_member, memberships_of, withdraw_invitation,
+};
 use oaktree_auth::{
-    AdminRepo, Binding, Delegation, IssuedToken, Narrow, Narrowing, OrgName, Permissions,
-    ProofKeyRequest, RepoName, RepoRef, Subject, Ttl, account_key_name, active_account,
-    add_account_key, approve_device_login, check_sign_in, find_device_login, finish_device_login,
-    load_account, random_id, save_account, start_device_login,
+    AdminRepo, AuthEngine, Binding, Delegation, IssuedToken, Narrow, Narrowing, OrgName,
+    Permissions, ProofKeyRequest, RepoName, RepoRef, Subject, Ttl, account_key_name,
+    active_account, add_account_key, approve_device_login, check_sign_in, find_device_login,
+    finish_device_login, list_accounts, load_account, random_id, save_account, start_device_login,
 };
 use oaktree_crypto::{HybridPublicKey, SealedEnvelope};
 use oaktree_storage::Transaction;
@@ -66,6 +69,49 @@ pub fn open_account(
     };
     save_account(tx, &account)?;
     Ok(account)
+}
+
+pub fn close_account(
+    auth: &AuthEngine,
+    tx: &mut Transaction,
+    subject: &Subject,
+    confirm: &str,
+    now_ns: i64,
+    mut live_repos: impl FnMut(&mut Transaction, &str) -> Result<Vec<String>, IamError>,
+) -> Result<AccountView, IamError> {
+    let mut account = own_account(tx, subject)?;
+    check_confirm_name(confirm, &account.id)?;
+    if account.platform_admin {
+        let all = list_accounts(tx, None, usize::MAX)?;
+        if !all
+            .iter()
+            .any(|one| one.platform_admin && !one.disabled && one.id != account.id)
+        {
+            return Err(IamError::Conflict(
+                "you are the only administrator of this server; appoint another first".to_string(),
+            ));
+        }
+    }
+    for held in memberships_of(tx, &account.id)? {
+        if held.org.personal && held.org.slug == account.id {
+            close_org(tx, held.org, None, now_ns, &mut live_repos)?;
+        } else {
+            drop_member(auth, tx, &held.org.id, &account.id)?;
+        }
+    }
+    for invitation in invitations_of(tx, &account.id)? {
+        withdraw_invitation(tx, &account.id, &invitation.org_id)?;
+    }
+    account.display_name.clone_from(&account.id);
+    account.platform_admin = false;
+    account.disabled = true;
+    for key in &mut account.keys {
+        key.label = "removed".to_string();
+        key.removed_at_ns.get_or_insert(now_ns);
+    }
+    save_account(tx, &account)?;
+    auth.revoke_all(tx, &format!("account:{}", account.id))?;
+    Ok(account.into())
 }
 
 fn first_key(public_key: HybridPublicKey, label: &str, now_ns: i64) -> AccountKey {
@@ -227,9 +273,7 @@ impl<S: Host> Run<S> for RemoveKey {
 
 impl<S: Host> Run<S> for ApproveDevice {
     fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<ApprovedDevice, S::Error> {
-        if !cx.permit.is_person() {
-            return Err(IamError::Blocked("a person has to approve this".to_string()).into());
-        }
+        cx.permit.check_person("a person has to approve this")?;
         let mut account = unmanaged_account(cx.tx, cx.permit.subject())?;
         let (_, login) = find_device_login(cx.tx, &self.user_code, cx.now_ns)?;
         let held = &cx.permit.token().claims.limits;

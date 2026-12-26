@@ -5,6 +5,7 @@ pub mod directory;
 pub mod egress;
 mod error;
 pub mod federation;
+pub mod following;
 pub mod gate;
 pub mod orgs;
 pub mod second_person;
@@ -35,6 +36,7 @@ pub struct Iam {
     keys: Arc<KeyRing>,
     root: Arc<RootKey>,
     settings: IamSettings,
+    resources: Arc<dyn Resources>,
     egress: Arc<dyn Egress>,
 }
 
@@ -50,7 +52,7 @@ impl Iam {
         let auth = AuthEngine::new(
             Arc::clone(&catalog),
             Arc::clone(&keys),
-            Arc::new(CatalogDirectory::new(resources)),
+            Arc::new(CatalogDirectory::new(Arc::clone(&resources))),
             settings.rates,
         );
         Ok(Self {
@@ -59,6 +61,7 @@ impl Iam {
             keys,
             root,
             settings,
+            resources,
             egress: Arc::new(NoEgress),
         })
     }
@@ -89,6 +92,10 @@ impl Iam {
 
     pub fn egress(&self) -> &dyn Egress {
         self.egress.as_ref()
+    }
+
+    pub(crate) fn resources(&self) -> &dyn Resources {
+        self.resources.as_ref()
     }
 
     pub fn refresh_keys(&self) -> Result<bool, IamError> {

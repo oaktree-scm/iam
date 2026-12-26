@@ -636,6 +636,7 @@ fn repeated_bad_tokens_lock_an_address_out_only_for_a_while() -> TestResult {
             &Presented {
                 peer: "10.0.0.9",
                 bearer: Some("oak1_nonsense.nonsense"),
+                has_authorization_header: true,
                 proof: None,
                 method: "GET",
                 path: "/",
@@ -752,6 +753,7 @@ fn present(
     let presented = Presented {
         peer,
         bearer: Some(&token.token),
+        has_authorization_header: true,
         proof,
         method: line.0,
         path: line.1,
@@ -864,5 +866,104 @@ fn a_quick_proof_key_ends_with_its_token_and_with_the_servers_keys() -> TestResu
     assert!(works(&second, &second_key)?);
     fx.with(|tx| fx.engine.revoke_token(tx, &second.token_id, NOW))?;
     assert!(!works(&second, &second_key)?);
+    Ok(())
+}
+
+#[test]
+fn gate_admission_route_charging_and_permit_gates_stay_inside_auth() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let catalog = Arc::new(MvccCatalog::open(dir.path().join("catalog.redb"))?);
+    let rates = GcraConfig {
+        burst_capacity: 6,
+        requests_per_second: 1,
+        ..GcraConfig::default()
+    };
+    let engine = AuthEngine::new(
+        Arc::clone(&catalog),
+        Arc::new(KeyRing::new(vec![Arc::new(KeySet::generate(1, 0)?)])?),
+        Arc::new(Everyone),
+        rates,
+    );
+    let empty = Presented {
+        peer: "203.0.113.5",
+        bearer: None,
+        has_authorization_header: false,
+        proof: None,
+        method: "GET",
+        path: "/v1/repos/acme/core/raw/a",
+    };
+    let anonymous = engine.admit(&empty, true, NOW)?;
+    assert!(matches!(anonymous.token.claims.subject, Subject::Anonymous { .. }));
+    assert!(matches!(engine.admit(&empty, false, NOW), Err(AuthError::MissingToken)));
+    let malformed_header = Presented {
+        has_authorization_header: true,
+        ..empty
+    };
+    assert!(matches!(engine.admit(&malformed_header, true, NOW), Err(AuthError::MissingToken)));
+
+    let keypair = HybridKeypair::generate()?;
+    let runner_proof = KeyProof::sign(
+        oaktree_api::runners::RUNNER_SIGN_IN,
+        "rn_1",
+        &keypair,
+        NOW,
+    )?;
+    let runner_record = oaktree_api::runners::Runner {
+        id: "rn_1".to_string(),
+        name: "one".to_string(),
+        org_id: Some("o_acme".to_string()),
+        public_key: keypair.public_key(),
+        labels: Default::default(),
+        accepts_untrusted: false,
+        paused: false,
+        added_by: "alice".to_string(),
+        added_at_ns: NOW,
+    };
+    let runner = catalog
+        .transact(|tx| {
+            engine.issue_for_runner(tx, &runner_record, &runner_proof, Ttl::minutes(5), NOW)
+        })?
+        .0;
+    let runner_claims = engine.open_issued(&runner)?.claims;
+    assert_eq!(runner_claims.limits.permissions, Permissions::RUNNER);
+    assert_eq!(runner_claims.limits.org_id.as_deref(), Some("o_acme"));
+
+    let job_token = catalog
+        .transact(|tx| {
+            engine.issue_for_job(
+                tx,
+                "o_acme",
+                "r_core",
+                JobIdentity {
+                    repo_id: "r_core".to_string(),
+                    run: 7,
+                    job: "test".to_string(),
+                    trusted: true,
+                },
+                Ttl::minutes(5),
+                NOW,
+            )
+        })?
+        .0;
+    let job_caller = Caller {
+        token: engine.verify_token(&job_token.token, NOW)?,
+        peer: "203.0.113.7".to_string(),
+    };
+    for attempt in 0..3 {
+        let allowed = catalog.look(|tx| {
+            engine.authorize_route::<WriteArtifacts, RepoRef>(tx, &job_caller, CORE, NOW)
+        });
+        if attempt < 2 {
+            let permit = allowed?;
+            assert!(permit.check_person("person required").is_err());
+            assert!(permit.check_triage("triage required").is_err());
+            assert!(!permit.may_see_collaborators());
+            assert!(!permit.may_see_path_rules());
+            assert!(permit.check_full_view().is_err());
+            assert!(!permit.is_path_limited());
+        } else {
+            assert!(matches!(allowed, Err(AuthError::RateLimited { .. })));
+        }
+    }
     Ok(())
 }

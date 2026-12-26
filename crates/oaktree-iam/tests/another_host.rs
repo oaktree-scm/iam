@@ -255,3 +255,142 @@ fn the_gate_asks_for_a_second_person_and_remembers_requests_for_any_host() -> An
     }
     Ok(())
 }
+
+#[test]
+fn directory_lifecycle_watch_and_vault_decisions_work_without_a_platform() -> Any<()> {
+    use oaktree_api::closing::AdministerOrg;
+    use oaktree_api::repos::{PathRule, Repo, RepoPolicy};
+    use oaktree_api::secrets::SecretInfo;
+    use oaktree_core::RepoPath;
+    use oaktree_iam::accounts::close_account;
+    use oaktree_iam::directory::{
+        Findable, check_collaborator, check_copy_out, redact_repo, shown_repo, still_may,
+    };
+    use oaktree_iam::following::Followed;
+    use oaktree_iam::orgs::{close_org, is_org_open, require_org};
+    use oaktree_iam::vault::{SecretUse, check_secret_call, check_secret_use};
+    use oaktree_auth::{Identity, OrgName};
+    use std::collections::BTreeSet;
+
+    let library = Library::new()?;
+    let now = library.now();
+    let op_key = HybridKeypair::generate()?;
+    library.iam.catalog().transact(|tx| {
+        open_account(tx, "olga", "olga".to_string(), op_key.public_key(), true, now)
+    })?;
+    let olga = library.sign_in("olga", &op_key)?;
+    let (ana, ben) = (library.person("ana")?, library.person("ben")?);
+    let create = CreateOrg {
+        slug: "acme".to_string(),
+        display_name: None,
+    };
+    let (acme, _) = invoke(&library, &ana, &create, &Options::default(), library.now())?;
+    library.iam.catalog().transact(|tx| -> Result<_, IamError> {
+        assert!(check_collaborator(tx, "ben", Role::Owner).is_err());
+        check_collaborator(tx, "ben", Role::Write)?;
+        let book = Book {
+            id: "b_atlas".to_string(),
+            name: "atlas".to_string(),
+            org_id: acme.id.clone(),
+            closed: false,
+            readers: BTreeMap::from([("ben".to_string(), Role::Read)]),
+        };
+        claim_repo_name(tx, &acme.id, &book.name, &book.id)?;
+        tx.put(BOOKS, &book.id, &book)?;
+        Ok(())
+    })?;
+
+    let mut sample = Repo {
+        id: "b_atlas".to_string(),
+        org_id: acme.id.clone(),
+        name: "atlas".to_string(),
+        description: String::new(),
+        visibility: Visibility::Public,
+        default_branch: "main".to_string(),
+        created_by: "ana".to_string(),
+        created_at_ns: now,
+        archived: false,
+        deleted_at_ns: None,
+        fork: None,
+        collaborators: BTreeMap::from([("ben".to_string(), Role::Read)]),
+        path_rules: vec![PathRule {
+            path: RepoPath::new("secret")?,
+            readers: Some(vec!["ana".to_string()]),
+            writers: None,
+        }],
+        policy: RepoPolicy::default(),
+    };
+
+    library.iam.catalog().look(|tx| -> Result<_, IamError> {
+        let mut findable = Findable::default();
+        assert!(findable.is_findable(tx, &Resource::from(&sample))?);
+        assert!(is_org_open(tx, &acme.id)?);
+        let mut for_ben = sample.clone();
+        assert!(shown_repo(tx, &ben.token, &mut for_ben, oaktree_auth::Permissions::READ_REPO)?);
+        assert!(for_ben.path_rules.is_empty());
+        let mut for_search = sample.clone();
+        redact_repo(tx, &ben.token, &mut for_search)?;
+        assert!(for_search.path_rules.is_empty());
+        let who = Identity::from(&ana.token.claims);
+        assert_eq!(
+            still_may(tx, &who, &Resource::from(&sample), oaktree_auth::Permissions::APPROVE)?,
+            None
+        );
+        let permit = library.iam.auth().authorize::<ReadRepo, RepoRef>(
+            tx,
+            &ben,
+            RepoName { org: "acme", repo: "atlas" },
+            library.now(),
+        )?;
+        assert!(check_copy_out(&permit, Visibility::Private, true, "o_other").is_err());
+        let secret = SecretInfo {
+            name: "DEPLOY".to_string(),
+            environment: Some("prod".to_string()),
+            branches: vec!["heads/main".to_string()],
+            repo_ids: Some(BTreeSet::from(["b_atlas".to_string()])),
+            hosts: BTreeSet::from(["api.example.com".to_string()]),
+            set_by: "ana".to_string(),
+            set_at_ns: now,
+        };
+        let wanted = SecretUse {
+            repo_id: "b_atlas",
+            org_id: &acme.id,
+            trusted: true,
+            on_branch: Some("heads/main"),
+            environment: Some("prod"),
+        };
+        check_secret_use(&secret, &wanted)?;
+        assert!(check_secret_use(&secret, &SecretUse { trusted: false, ..wanted }).is_err());
+        check_secret_call(&permit, &secret, "api.example.com")?;
+        assert!(check_secret_call(&permit, &secret, "evil.example.com").is_err());
+        Ok(())
+    })?;
+
+    let suspend = json!({ "org": "acme", "suspend": "paused for review" });
+    library.ask(&olga, Entry::signed_in::<AdministerOrg>(), suspend)?;
+    library.iam.catalog().look(|tx| -> Result<_, IamError> {
+        let mut findable = Findable::default();
+        assert!(!findable.is_findable(tx, &Resource::from(&sample))?);
+        Ok(())
+    })?;
+    sample.visibility = Visibility::Private;
+    let resume = json!({ "org": "acme", "resume": true });
+    library.ask(&olga, Entry::signed_in::<AdministerOrg>(), resume)?;
+    let news = library.iam.news(&ana, Followed::Org(OrgName("acme")), Some(0), 50, library.now())?;
+    assert_eq!(news.owner, acme.id);
+
+    library.iam.catalog().transact(|tx| -> Result<_, IamError> {
+        let org = require_org(tx, &acme.id)?;
+        close_org(tx, org, Some("acme"), library.now(), |_, _| Ok(Vec::new()))?;
+        close_account(
+            library.iam.auth(),
+            tx,
+            &ben.token.claims.subject,
+            "ben",
+            library.now(),
+            |_, _| Ok(Vec::new()),
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}

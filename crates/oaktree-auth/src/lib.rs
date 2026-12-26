@@ -91,6 +91,8 @@ pub enum AuthError {
     PathScopeViolation(String),
     #[error("could not confirm that this was signed by '{0}'")]
     ImpersonationBlocked(String),
+    #[error("not allowed: {0}")]
+    Blocked(String),
     #[error("{0}")]
     Refused(String),
     #[error("too many requests; try again in {retry_after_ms} ms")]

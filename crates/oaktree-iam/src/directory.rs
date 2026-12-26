@@ -1,19 +1,22 @@
 use crate::IamError;
-use crate::orgs::{Fleet, Org, Role, load_fleet, load_member, load_org, team_role, teams_of};
-use oaktree_api::repos::{PathRule, Visibility};
+use crate::orgs::{
+    Fleet, Org, Role, is_org_open, load_fleet, load_member, load_org, team_role, teams_of,
+};
+use oaktree_api::repos::{PathRule, Repo, Visibility};
 use oaktree_auth::{
-    AuthError, CapabilityToken, Directory, Grant, Identity, OrgName, OrgRef, Permissions, RepoName,
-    RepoRef, Subject, load_account, load_installation, load_policy,
+    Action, AuthError, CapabilityToken, Directory, Grant, Identity, OrgName, OrgRef, Permissions,
+    Permit, RepoName, RepoRef, Subject, active_account, load_account, load_installation,
+    load_policy,
 };
 use oaktree_core::{RepoPath, validate_clean_text};
 use oaktree_storage::Transaction;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 pub use oaktree_api::directory::*;
 
-const NAMES: &str = "sys.names";
-const REPO_NAMES: &str = "sys.repo_names";
+pub(crate) const NAMES: &str = "sys.names";
+pub(crate) const REPO_NAMES: &str = "sys.repo_names";
 const LONGEST_NOTE: usize = 4000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +135,83 @@ pub struct Resource<'a> {
     pub archived: bool,
     pub collaborators: &'a BTreeMap<String, Role>,
     pub path_rules: &'a [PathRule],
+}
+
+impl<'a> From<&'a Repo> for Resource<'a> {
+    fn from(repo: &'a Repo) -> Self {
+        Self {
+            id: &repo.id,
+            name: &repo.name,
+            org_id: &repo.org_id,
+            visibility: repo.visibility,
+            archived: repo.archived,
+            collaborators: &repo.collaborators,
+            path_rules: &repo.path_rules,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Findable {
+    open_orgs: HashMap<String, bool>,
+}
+
+impl Findable {
+    pub fn is_findable(
+        &mut self,
+        tx: &mut Transaction,
+        repo: &Resource<'_>,
+    ) -> Result<bool, IamError> {
+        if repo.visibility != Visibility::Public {
+            return Ok(false);
+        }
+        if let Some(open) = self.open_orgs.get(repo.org_id) {
+            return Ok(*open);
+        }
+        let open = is_org_open(tx, repo.org_id)?;
+        self.open_orgs.insert(repo.org_id.to_string(), open);
+        Ok(open)
+    }
+}
+
+pub fn check_collaborator(
+    tx: &mut Transaction,
+    account: &str,
+    role: Role,
+) -> Result<(), IamError> {
+    if matches!(role, Role::Owner | Role::Member) {
+        return Err(IamError::Validation(
+            "collaborators can have 'read', 'triage', 'write' or 'maintainer'".to_string(),
+        ));
+    }
+    active_account(tx, account)?;
+    Ok(())
+}
+
+pub fn check_copy_out<A: Action>(
+    from: &Permit<A, RepoRef>,
+    source_visibility: Visibility,
+    has_hidden_paths: bool,
+    target_org_id: &str,
+) -> Result<Visibility, IamError> {
+    if !from.unreadable_paths().is_empty() {
+        return Err(IamError::Blocked(
+            "you can't read all of this repository, so you can't fork it".to_string(),
+        ));
+    }
+    let leaves = source_visibility != Visibility::Public && from.target().org.id != target_org_id;
+    if (leaves || has_hidden_paths) && !from.may(Permissions::ADMIN_REPO) {
+        return Err(IamError::Blocked(
+            "only an administrator can copy a private repository to another organization, or \
+             one with hidden folders"
+                .to_string(),
+        ));
+    }
+    Ok(if has_hidden_paths {
+        Visibility::Private
+    } else {
+        source_visibility
+    })
 }
 
 pub trait Resources: Send + Sync {
@@ -396,6 +476,67 @@ pub fn permissions_on(
     }
     let grant = grant_on(tx, &claims.into(), repo)?;
     Ok(grant.permissions.intersect(claims.limits.permissions))
+}
+
+pub fn shown_repo(
+    tx: &mut Transaction,
+    token: &CapabilityToken,
+    repo: &mut Repo,
+    needed: Permissions,
+) -> Result<bool, IamError> {
+    let held = permissions_on(tx, token, &Resource::from(&*repo))?;
+    if !held.contains(needed) {
+        return Ok(false);
+    }
+    if !held.contains(Permissions::READ_ORG) {
+        repo.collaborators.clear();
+    }
+    if !held.contains(Permissions::ADMIN_REPO) {
+        repo.path_rules.clear();
+    }
+    Ok(true)
+}
+
+pub fn redact_repo(
+    tx: &mut Transaction,
+    token: &CapabilityToken,
+    repo: &mut Repo,
+) -> Result<(), IamError> {
+    if repo.collaborators.is_empty() && repo.path_rules.is_empty() {
+        return Ok(());
+    }
+    let held = match permissions_on(tx, token, &Resource::from(&*repo)) {
+        Ok(held) => held,
+        Err(IamError::NotFound(_) | IamError::Auth(AuthError::NotVisible(_))) => Permissions::NONE,
+        Err(other) => return Err(other),
+    };
+    if !held.contains(Permissions::READ_ORG) {
+        repo.collaborators.clear();
+    }
+    if !held.contains(Permissions::ADMIN_REPO) {
+        repo.path_rules.clear();
+    }
+    Ok(())
+}
+
+pub fn still_may(
+    tx: &mut Transaction,
+    who: &Identity<'_>,
+    repo: &Resource<'_>,
+    needed: Permissions,
+) -> Result<Option<&'static str>, IamError> {
+    if let Subject::Account { id } = who.subject
+        && load_account(tx, id)?.is_none_or(|account| account.disabled)
+    {
+        return Ok(Some("that account was stopped"));
+    }
+    match grant_on(tx, who, repo) {
+        Ok(grant) if grant.permissions.contains(needed) => Ok(None),
+        Ok(_) | Err(IamError::NotFound(_) | IamError::Auth(AuthError::NotVisible(_))) => {
+            Ok(Some("they may no longer approve here"))
+        }
+        Err(other) => Err(other),
+    }
 }
 
 impl Directory for CatalogDirectory {

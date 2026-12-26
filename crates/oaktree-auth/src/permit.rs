@@ -186,8 +186,95 @@ impl<A: Action, S: Scope> Permit<A, S> {
         self.token.claims.agent.as_ref()
     }
 
+    pub fn via_installation(&self) -> Option<&str> {
+        self.token.claims.via_installation.as_deref()
+    }
+
     pub fn is_person(&self) -> bool {
         self.is_person
+    }
+
+    pub fn check_person(&self, reason: &str) -> Result<(), AuthError> {
+        if self.is_person {
+            Ok(())
+        } else {
+            Err(AuthError::Blocked(reason.to_string()))
+        }
+    }
+
+    pub fn check_other_person(&self, sponsor: &str, reason: &str) -> Result<(), AuthError> {
+        if self.is_person && self.sponsor() != sponsor {
+            Ok(())
+        } else {
+            Err(AuthError::Blocked(reason.to_string()))
+        }
+    }
+
+    pub fn check_actor(&self, actor: &str, reason: &str) -> Result<(), AuthError> {
+        if self.actor() == actor {
+            Ok(())
+        } else {
+            Err(AuthError::Blocked(reason.to_string()))
+        }
+    }
+
+    pub fn is_actor_or_sponsor(&self, actor: &str, sponsor: &str) -> bool {
+        self.actor() == actor || self.sponsor() == sponsor
+    }
+
+    pub fn check_actor_or_sponsor_or(
+        &self,
+        actor: &str,
+        sponsor: &str,
+        override_permission: Permissions,
+        reason: &str,
+    ) -> Result<(), AuthError> {
+        if self.is_actor_or_sponsor(actor, sponsor) || self.may(override_permission) {
+            Ok(())
+        } else {
+            Err(AuthError::Blocked(reason.to_string()))
+        }
+    }
+
+    pub fn check_sponsor_or(
+        &self,
+        sponsor: &str,
+        override_permission: Permissions,
+        reason: &str,
+    ) -> Result<(), AuthError> {
+        if self.sponsor() == sponsor || self.may(override_permission) {
+            Ok(())
+        } else {
+            Err(AuthError::Blocked(reason.to_string()))
+        }
+    }
+
+    pub fn check_holder_or_sponsor(
+        &self,
+        holder: &str,
+        sponsor: &str,
+        override_permission: Permissions,
+        reason: &str,
+    ) -> Result<(), AuthError> {
+        let sponsors = self.is_person && self.sponsor() == sponsor;
+        if self.actor() == holder || sponsors || self.may(override_permission) {
+            Ok(())
+        } else {
+            Err(AuthError::Blocked(reason.to_string()))
+        }
+    }
+
+    pub fn check_any_actor_or(
+        &self,
+        actors: &[&str],
+        override_permission: Permissions,
+        reason: &str,
+    ) -> Result<(), AuthError> {
+        if actors.contains(&self.actor()) || self.may(override_permission) {
+            Ok(())
+        } else {
+            Err(AuthError::Blocked(reason.to_string()))
+        }
     }
 
     pub fn token(&self) -> &CapabilityToken {
@@ -199,6 +286,34 @@ impl<A: Action, S: Scope> Permit<A, S> {
             .permissions
             .intersect(self.token.claims.limits.permissions)
             .contains(permission)
+    }
+
+    pub fn check_triage(&self, reason: &str) -> Result<(), AuthError> {
+        if self.may(Permissions::TRIAGE) {
+            Ok(())
+        } else {
+            Err(AuthError::Blocked(reason.to_string()))
+        }
+    }
+
+    pub fn may_see_collaborators(&self) -> bool {
+        self.may(Permissions::READ_ORG)
+    }
+
+    pub fn may_see_path_rules(&self) -> bool {
+        self.may(Permissions::ADMIN_REPO)
+    }
+
+    pub fn check_full_view(&self) -> Result<(), AuthError> {
+        if self.grant.unreadable.is_empty() || self.may(Permissions::ADMIN_REPO) {
+            Ok(())
+        } else {
+            Err(AuthError::NotVisible("part of this repository".to_string()))
+        }
+    }
+
+    pub fn is_path_limited(&self) -> bool {
+        !self.token.claims.limits.write_paths.is_empty()
     }
 
     pub fn permissions(&self) -> Permissions {

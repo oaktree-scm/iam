@@ -1,21 +1,24 @@
 use crate::IamError;
 use crate::directory::{
-    check_note, check_shown_name, claim_org_name, forward_org_name, repo_id_by_name,
+    check_note, check_shown_name, claim_org_name, find_org, forward_org_name, repo_id_by_name,
     repo_ids_by_name, validate_slug,
 };
 use crate::gate::{Cx, Page, Run, list_page};
 use crate::gate::Host;
 use crate::second_person::check_guard_list;
+use oaktree_api::closing::AdministerOrg;
 use oaktree_auth::{
-    AuthEngine, IssuedToken, Narrow, Narrowing, NewToken, Permissions, Subject, active_account,
-    random_id,
+    AuthEngine, IssuedToken, Narrow, Narrowing, NewToken, OrgName, Permissions, Subject,
+    active_account, random_id,
 };
+use oaktree_core::validate_clean_text;
 use oaktree_storage::Transaction;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 pub use oaktree_api::orgs::*;
 
 const ORGS: &str = "sys.orgs";
+pub const CLOSED: &str = "sys.closed_orgs";
 const MEMBERS: &str = "sys.members";
 const MEMBERSHIPS: &str = "sys.memberships";
 const TEAMS: &str = "sys.teams";
@@ -35,6 +38,79 @@ pub fn save_org(tx: &mut Transaction, org: &Org) -> Result<(), IamError> {
 
 pub fn require_org(tx: &mut Transaction, id: &str) -> Result<Org, IamError> {
     load_org(tx, id)?.ok_or_else(|| IamError::NotFound("that organization".to_string()))
+}
+
+pub fn is_org_open(tx: &mut Transaction, org_id: &str) -> Result<bool, IamError> {
+    Ok(load_org(tx, org_id)?.is_some_and(|org| org.closed.is_none()))
+}
+
+pub(crate) fn check_confirm_name(said: &str, name: &str) -> Result<(), IamError> {
+    if said == name {
+        Ok(())
+    } else {
+        Err(IamError::Validation(format!("to confirm, repeat the name '{name}'")))
+    }
+}
+
+pub fn close_org(
+    tx: &mut Transaction,
+    mut org: Org,
+    confirm: Option<&str>,
+    now_ns: i64,
+    mut live_repos: impl FnMut(&mut Transaction, &str) -> Result<Vec<String>, IamError>,
+) -> Result<Org, IamError> {
+    if let Some(said) = confirm {
+        check_confirm_name(said, &org.slug)?;
+        if org.personal {
+            return Err(IamError::Conflict(
+                "this goes away together with its account: oak account delete".to_string(),
+            ));
+        }
+    }
+    let left = live_repos(tx, &org.id)?;
+    if !left.is_empty() {
+        let names: Vec<String> = left.iter().map(|name| format!("{}/{name}", org.slug)).collect();
+        return Err(IamError::Conflict(format!(
+            "delete or transfer the repositories first: {}",
+            names.join(", ")
+        )));
+    }
+    org.closed = Some(Closed {
+        at_ns: now_ns,
+        reason: "it was deleted".to_string(),
+    });
+    save_org(tx, &org)?;
+    disband(tx, &org.id)?;
+    tx.put(CLOSED, &format!("{now_ns:020}/{}", org.id), &org.slug)?;
+    Ok(org)
+}
+
+impl<S: Host> Run<S> for AdministerOrg {
+    fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Org, S::Error> {
+        let mut org = find_org(cx.tx, OrgName(&self.org))?;
+        if self.resume && self.suspend.is_some() {
+            return Err(IamError::Validation("either suspend or resume".to_string()).into());
+        }
+        if self.resume {
+            org.closed = None;
+            let marks: Vec<(String, String)> = cx.tx.list(CLOSED, "", None, usize::MAX)?;
+            for (place, _) in marks.iter().filter(|(place, _)| place.ends_with(&org.id)) {
+                cx.tx.delete(CLOSED, place)?;
+            }
+        }
+        if let Some(reason) = &self.suspend {
+            validate_clean_text(reason, 500).map_err(IamError::from)?;
+            org.closed = Some(Closed {
+                at_ns: cx.now_ns,
+                reason: reason.clone(),
+            });
+        }
+        org.quota.most_repos = self.most_repos.or(org.quota.most_repos);
+        org.quota.most_bytes_per_repo =
+            self.most_bytes_per_repo.or(org.quota.most_bytes_per_repo);
+        save_org(cx.tx, &org)?;
+        Ok(org)
+    }
 }
 
 pub fn load_member(
@@ -366,9 +442,7 @@ pub fn drop_member(
 
 impl<S: Host> Run<S> for LeaveOrg {
     fn run(&self, cx: &mut Cx<'_, Self, S>) -> Result<Member, S::Error> {
-        if !cx.permit.is_person() {
-            return Err(IamError::Blocked("only you can leave for yourself".to_string()).into());
-        }
+        cx.permit.check_person("only you can leave for yourself")?;
         let account = account_of(cx.permit.subject())?.to_string();
         let org_id = cx.target().id.clone();
         let member = drop_member(cx.iam().auth(), cx.tx, &org_id, &account)?;

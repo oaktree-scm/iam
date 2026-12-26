@@ -91,6 +91,7 @@ pub fn auth_kind(error: &AuthError) -> ErrorKind {
         | AuthError::PermissionDenied { .. }
         | AuthError::PathScopeViolation(_)
         | AuthError::ImpersonationBlocked(_)
+        | AuthError::Blocked(_)
         | AuthError::Refused(_) => ErrorKind::Forbidden,
     }
 }

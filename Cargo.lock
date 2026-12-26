@@ -942,8 +942,8 @@ dependencies = [
 
 [[package]]
 name = "oaktree-api"
-version = "0.1.1"
-source = "git+https://github.com/oaktree-scm/api?tag=v0.1.1#d461afac8d2d605a47ca58bcea96289079847076"
+version = "0.1.2"
+source = "git+https://github.com/oaktree-scm/api?tag=v0.1.2#9b14dcfb0ec37d8e9f0b1d7a54ce7cdf07f1c3c1"
 dependencies = [
  "base64",
  "globset",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "oaktree-auth"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "globset",
@@ -1026,8 +1026,8 @@ dependencies = [
 
 [[package]]
 name = "oaktree-derive"
-version = "0.1.1"
-source = "git+https://github.com/oaktree-scm/engine?tag=v0.1.1#4a4ced49571a61d2a7b9383f8d011f155fcd006a"
+version = "0.1.2"
+source = "git+https://github.com/oaktree-scm/engine?tag=v0.1.2#e868e5cd32bc10b581ca9acd35ee8b590fcc581d"
 dependencies = [
  "dashmap",
  "oaktree-core",
@@ -1047,7 +1047,7 @@ source = "git+https://github.com/oaktree-scm/guard?tag=v0.1.1#62a013fdaccd46f1e8
 
 [[package]]
 name = "oaktree-iam"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "oaktree-api",
@@ -1067,8 +1067,8 @@ dependencies = [
 
 [[package]]
 name = "oaktree-merge"
-version = "0.1.1"
-source = "git+https://github.com/oaktree-scm/engine?tag=v0.1.1#4a4ced49571a61d2a7b9383f8d011f155fcd006a"
+version = "0.1.2"
+source = "git+https://github.com/oaktree-scm/engine?tag=v0.1.2#e868e5cd32bc10b581ca9acd35ee8b590fcc581d"
 dependencies = [
  "dashmap",
  "oaktree-core",
@@ -1084,8 +1084,8 @@ dependencies = [
 
 [[package]]
 name = "oaktree-storage"
-version = "0.1.1"
-source = "git+https://github.com/oaktree-scm/storage?tag=v0.1.1#924c3cef502407845702069fc86b0295b58e6061"
+version = "0.1.2"
+source = "git+https://github.com/oaktree-scm/storage?tag=v0.1.2#1ccfac33c930426249175ce6472334f3f65bbec2"
 dependencies = [
  "crc32fast",
  "oaktree-core",
